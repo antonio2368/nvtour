@@ -6406,6 +6406,7 @@ H.status = function()
   end)
   return {
     ok = true,
+    id = type(vim.g.nvtour_id) == "string" and vim.g.nvtour_id or nil,
     title = S.tour.title,
     tour_sheet = S.tour.sheet,
     current = S.tour.current,

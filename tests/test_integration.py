@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
 import socket
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -474,7 +477,7 @@ def test_discovery_live_and_stale(cli, sandbox, nvim_proc):
         live = [i for i in data["instances"] if i["state"] == "live"][0]
         assert live["pid"] == nvim_proc.pid and live["score"] == 100
         text = ok(cli("--workspace", str(sandbox.ws), "instances", socket=False))
-        assert f"{nvim_proc.pid}  live  100  {sandbox.ws}" in text and "999999  stale" in text
+        assert f"{live['id']}  {nvim_proc.pid}  live  100  {sandbox.ws}" in text and "-  999999  stale" in text
         r = cli("--workspace", str(sandbox.ws), "attach", socket=False)
         assert f"pid {nvim_proc.pid}" in ok(r) and "exact match" in r.stdout
         r = cli("--workspace", str(sandbox.ws), "instances", "--prune", socket=False)
@@ -501,6 +504,71 @@ def second_nvim(sandbox, tmp_path):
     finally:
         proc.kill()
         proc.wait(timeout=10)
+
+
+def test_nvtour_id_is_claimed_unique_and_attachable(cli, nv, sandbox, nvim_proc, second_nvim, tmp_path):
+    data = json.loads(ok(cli("--workspace", str(sandbox.ws), "--json", "instances", socket=False)))
+    ids = {i["pid"]: i["id"] for i in data["instances"] if i["state"] == "live"}
+    assert len(ids) == 2 and all(re.fullmatch(r"[a-z]+[0-9]*", v) for v in ids.values())
+    assert len(set(ids.values())) == 2
+    mine = ids[nvim_proc.pid]
+    assert nv.vars["nvtour_id"] == mine
+    claim = sandbox.runtime / "nvtour" / "ids" / mine
+    assert claim.read_text().strip() == str(nvim_proc.pid)
+    # A second probe keeps the same IDs.
+    again = json.loads(ok(cli("--workspace", str(sandbox.ws), "--json", "instances", socket=False)))
+    assert {i["pid"]: i["id"] for i in again["instances"] if i["state"] == "live"} == ids
+    # attach by ID pins that nvim, also when the workspace does not match it.
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    r = cli("--workspace", str(other), "attach", mine, socket=False)
+    assert f"attached: {mine}  pid {nvim_proc.pid}" in ok(r) and "(by ID)" in r.stdout
+    assert ok(cli("--workspace", str(other), "where", socket=False))
+    ok(cli("--workspace", str(other), "attach", "--clear", socket=False))
+    # An ambiguous choice tells the agent to ask for the ID; an unknown ID lists the live ones.
+    r = cli("--workspace", str(other), "where", socket=False)
+    assert r.returncode == 3 and "<leader>wi" in r.stderr and f"  {mine}  pid {nvim_proc.pid}" in r.stderr
+    r = cli("--workspace", str(other), "attach", "nosuchword", socket=False)
+    assert r.returncode == 3 and "nvtour ID 'nosuchword'" in r.stderr and mine in r.stderr
+    # The key copies the line for the agent; status shows the ID.
+    lhs = nv.exec_lua("return vim.fn.maparg('<leader>wi', 'n', false, true).desc")
+    assert lhs.startswith("nvtour id")
+    nv.exec_lua("vim.fn.maparg('<leader>wi', 'n', false, true).callback()")
+    assert nv.funcs.getreg('"') == f"Use nvtour nvim {mine}."
+    assert ok(cli("status")).splitlines()[-1].startswith(f"nvim: {mine} ")
+
+
+def test_nvtour_id_takes_over_a_stale_claim_and_is_released_on_exit(sandbox, tmp_path):
+    ids = sandbox.runtime / "nvtour" / "ids"
+    ids.mkdir(parents=True, exist_ok=True)
+    if os.path.exists("/proc/999997"):
+        pytest.skip("pid 999997 exists")
+    taken = {p.name for p in ids.iterdir()}
+    word = next(w for w in ("zebra", "yarrow", "yak", "wren") if w not in taken)
+    # A claim of a dead pid is stale: a new nvim that wants that word takes it over.
+    (ids / word).write_text("999997\n")
+    cwd = tmp_path / "third"
+    cwd.mkdir()
+    proc = subprocess.Popen(["nvim", "--headless", "--clean"], cwd=cwd, env=clean_env(sandbox.runtime),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    import pynvim
+
+    try:
+        sock = wait_for_socket(sandbox.runtime, proc.pid)
+        nvim = pynvim.attach("socket", path=sock)
+        src = (Path(__file__).resolve().parent.parent / "nvtour" / "lua" / "nvtour_id.lua").read_text()
+        nvim.vars["nvtour_id"] = word  # as if it had that word before the claim file was lost
+        assert nvim.exec_lua(src) == word and (ids / word).read_text().strip() == str(proc.pid)
+        assert nvim.exec_lua(src) == word  # idempotent
+        with contextlib.suppress(Exception):  # the connection closes with nvim
+            nvim.command("qa!")
+        proc.wait(timeout=10)
+        assert not (ids / word).exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        (ids / word).unlink(missing_ok=True)
 
 
 def test_only_instance_is_selected_with_a_note(cli, sandbox, tmp_path):

@@ -76,8 +76,11 @@ returns:
 
 ```lua
 { pid = vim.fn.getpid(), cwd = vim.fn.getcwd(), version = vim.version(),
-  buffers = <listed, named buffers, realpath'd, max 200>, tabpages = #vim.api.nvim_list_tabpages() }
+  buffers = <listed, named buffers, realpath'd, max 200>, tabpages = #vim.api.nvim_list_tabpages(),
+  id = <the nvtour ID, see below; "" when the claim failed> }
 ```
+
+The probe runs the ID chunk (`nvtour/lua/nvtour_id.lua`) first, in a `pcall`.
 
 A socket that fails the probe (connection refused or timeout) is reported as `unresponsive`.
 
@@ -102,6 +105,31 @@ Pick the unique highest score > 0. If exactly one live instance exists, pick it 
 (`kind = "only instance"`, with a note on stderr). Ties, or several instances that all score 0 →
 not selectable. If no instance is live but some are blocked → exit 5 (ask the user to answer the
 prompt).
+
+### nvtour ID
+
+A short word (`otter`, from a built-in list of about 200 short nouns, the same list as the deck reader's IDs)
+that names one live nvim, so the user can tell the agent which nvim to use: `<leader>wi` copies
+`Use nvtour nvim otter.`, and the agent runs `nvtour attach otter`.
+
+- The chunk `nvtour/lua/nvtour_id.lua` claims the word, keeps it in `g:nvtour_id`, installs the key and
+  returns the ID. It runs in each discovery probe, before the runtime when the runtime loads, and (optional)
+  from `init.lua` with `pcall(dofile, PATH)` after `mapleader` (`nvtour doctor` prints the line). It is
+  idempotent: a second run keeps the ID.
+- A claim is `<base>/ids/<word>` holding the pid, created with an exclusive create (`uv.fs_open(path, "wx")`).
+  `<base>` is `$XDG_RUNTIME_DIR/nvtour` (fallback `~/.cache/nvtour`), as for the pins. A claim whose pid is not
+  a live nvim (`kill(pid, 0)`, and `/proc/<pid>/comm` starts with `nvim` when readable) is stale and is taken
+  over; an empty claim younger than 5 s is being written and is not taken. When all words are claimed, the
+  words get a digit (`otter2`).
+- The chunk keeps `g:nvtour_id` when its claim is still ours (or can be made again), else it claims a word
+  from a random start in the list. A `VimLeavePre` autocmd (augroup `nvtour_id`) removes the claim when it
+  holds our pid.
+- The key is `g:nvtour_keys.id` (default `<leader>wi`; `""` for none), normal mode, set only when free (one
+  warning, `g:nvtour_id_key_warned`). Its `desc` starts with `nvtour id`; a later run sees the key as ours and
+  does not set it again. It puts the line in the unnamed register and, when `has('clipboard')`, in `+`.
+- `instances` lists the ID first; `attach ID` selects the live instance with that ID (exit 3 with the
+  live instances when none has it); `status` has `id`. An argument of `attach` that matches `[a-z]+[0-9]*`
+  and is not an existing path is an ID.
 
 ### Precedence of socket choice
 
@@ -128,7 +156,7 @@ live instance.
 |---|---|---|
 | 0 | ok | |
 | 2 | usage error | argparse message (or invalid `--timeout`/`--context`, stdin is a terminal, a bad tour file: §15) |
-| 3 | no unique match | table of live instances (pid, cwd, score) + hint: `open nvim in <W>` or `nvtour attach <pid>` |
+| 3 | no unique match, or no live nvim with the given ID | table of live instances (ID, pid, score, cwd) + hint: ask the user for the nvtour ID (`<leader>wi` copies it), then `nvtour attach <id>` |
 | 4 | no live nvim at all, or `--socket` path missing | `no running nvim found; open nvim in <W> and retry` / `socket not found: P` |
 | 5 | RPC failure or timeout, nvim waiting for input | message with the phase; `waiting for input ... not run` |
 | 6 | bad file / range (file missing, L1 > L2, beyond EOF, `--expect` mismatch); `marks --wait` without a mark | message (`no marks after S s`) |
@@ -145,7 +173,7 @@ Global flags (before the subcommand): `--socket PATH`, `--workspace DIR`, `--jso
 
 ```
 nvtour instances [--prune]
-nvtour attach [PID|SOCKET] [--clear]
+nvtour attach [ID|PID|SOCKET] [--clear]
 nvtour where
 nvtour marks [--wait SECONDS] [--clear]
 nvtour open FILE[:LINE[:COL]]
@@ -219,10 +247,10 @@ msgpack) and `resolved_from` instead of `l1` and `l2`.
 
 ### Commands
 
-- **instances** — prints one line per socket: `pid  state(live|stale|unresponsive|blocked)  score
-  cwd (#buffers)`. With `--prune` unlinks stale sockets (Unix sockets owned by the user only).
+- **instances** — prints one line per socket: `id  pid  state(live|stale|unresponsive|blocked)  score
+  cwd (#buffers)` (`-` for no ID). With `--prune` unlinks stale sockets (Unix sockets owned by the user only).
 - **attach** — selects and pins an instance. With no argument runs selection; prints
-  `attached: pid P  socket S  cwd C  (exact match|subdir|parent|buffers)`. It also loads the Lua runtime
+  `attached: ID  pid P  socket S  cwd C  (exact match|subdir|parent|buffers|by ID)`. It also loads the Lua runtime
   in that nvim (§5, "Marks": the mark keys are installed when the runtime loads); when that fails it prints
   `warning: could not load the nvtour runtime: ...` on stderr and still pins.
 - **where** — context for "point and ask", read from the user's file window (the current window,
@@ -1315,6 +1343,9 @@ DEFAULT_KEYS = {
 
 `mark` adds a mark on the cursor line or the selection; `mark_note` does the same and asks for a comment.
 
+The ID key (`id`, default `<leader>wi`) is not in `KEYS`: the ID chunk installs it, also without the runtime
+(§3, "nvtour ID"), and `clear` or a runtime upgrade does not remove it.
+
 `peek` shows the full content of the step under the cursor in a float (§6, "Peek a step"). While the float
 is open, `<Esc>` and `q` are mapped (buffer-local) to close it; they are removed on close.
 
@@ -1343,7 +1374,9 @@ current step.
 3. Never close windows/tabs we did not create (panel window, diff tabs, the peek float and the fade
    curtain only). The fade shows the old buffer again for a moment with `'modifiable'` off, and
    always restores it.
-4. Never touch an nvim instance the user did not select (no broadcasting).
+4. Never touch an nvim instance the user did not select (no broadcasting). The one exception is the probe's
+   ID chunk (§3, "nvtour ID"): it sets `g:nvtour_id`, the `<leader>wi` key (only when free) and one
+   `VimLeavePre` autocmd, so the user can name the nvim to use.
 5. Every command has one timeout budget for all its RPC calls; a hang never blocks the agent for
    more than `--timeout` seconds (plus the 2 s discovery probes, which run in parallel). A command
    is not sent to an nvim that waits for input.

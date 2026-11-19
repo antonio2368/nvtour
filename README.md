@@ -47,9 +47,10 @@ Neovim in parallel. You step through the tour with `]w` / `[w`.
 | ⚓ **Steps follow your edits** | When you edit a file during a tour, the steps move with the lines. `status` reports a step that moved or was lost. |
 
 > [!IMPORTANT]
-> **nvtour never writes to a file buffer or to a file you edit.** It writes only its own pin cache
-> (`$XDG_RUNTIME_DIR/nvtour/`), and `instances --prune` removes stale nvim sockets. Plugins that react to
-> window or buffer switches (auto-save, session savers) are outside this promise.
+> **nvtour never writes to a file buffer or to a file you edit.** It writes only its own pin cache and
+> the claims of the [nvtour IDs](#which-nvim-the-nvtour-id) (`$XDG_RUNTIME_DIR/nvtour/`), and
+> `instances --prune` removes stale nvim sockets. Plugins that react to window or buffer switches (auto-save,
+> session savers) are outside this promise.
 
 ---
 
@@ -71,7 +72,8 @@ Optional, for `nvtour diagram`: [`mermaid-ascii`](https://github.com/AlexanderGr
 (Mermaid) and `graph-easy` (`sudo apt install libgraph-easy-perl`, for Graphviz DOT).
 
 **No nvim plugin is needed.** The Lua runtime is sent over RPC the first time a command runs, and again when
-its version changes.
+its version changes. One optional line in `init.lua` gives each nvim its [nvtour ID](#which-nvim-the-nvtour-id)
+at start.
 
 Then ask your agent to *"walk me through this bug in nvim"*.
 
@@ -735,7 +737,7 @@ nvtour step src/cache.cpp:31-38 --label "load from the store" --via 'a miss call
 
 | command | what it does |
 |---|---|
-| `attach [PID\|SOCKET]`, `attach --clear` | select and pin an instance |
+| `attach [ID\|PID\|SOCKET]`, `attach --clear` | select and pin an instance (`ID`: the [nvtour ID](#which-nvim-the-nvtour-id)) |
 | `instances [--prune]` | list instances (`live`, `stale`, `unresponsive`, `blocked`) |
 | `doctor` | check the setup |
 
@@ -800,6 +802,7 @@ is skipped. The tour keys are set when a tour starts and removed by `clear`. The
 | `<leader>wa` | turn the [animation](#animation) of jumps on or off |
 | `]r` / `[r` | focus the next / previous [part](#parts) of the current step (after the last one: no focus) |
 | `<leader>wm` / `<leader>wM` | mark the cursor line or the selection for the agent / the same, then ask for a comment (see [Marks](#marks)); normal and visual mode; always installed, also without a tour |
+| `<leader>wi` | copy `Use nvtour nvim otter.` (the [nvtour ID](#which-nvim-the-nvtour-id) of this nvim), to tell the agent which nvim to use; installed by any probe of the agent, or by the `init.lua` line |
 | `<leader>wc` | clear everything |
 
 **In the panel:** `<CR>` or a click jumps to the step under the cursor (on a chapter line, a file name or a link
@@ -911,7 +914,7 @@ vim.api.nvim_create_autocmd("User", {
 |:---:|---|
 | `0` | ok |
 | `2` | usage error (also a bad tour file, an unknown key in it, or a range with `focus --steps`) |
-| `3` | no unique matching nvim (table of live instances on stderr) |
+| `3` | no unique matching nvim, or no nvim with that ID (table of live instances with their IDs on stderr) |
 | `4` | no live nvim at all, or the `--socket` path does not exist |
 | `5` | RPC failure or timeout; `waiting for input` means nvim is at a prompt and nothing ran |
 | `6` | bad file, range, text range or `--expect` (also `goto` on a lost step, or a failed entry of `apply`: `step[4]: ...`); `marks --wait`: `no marks after S s` |
@@ -951,7 +954,28 @@ The unique highest score > 0 wins. If only one nvim runs, it is used even with s
 stderr). Ties, or several instances that all score 0, give exit 3.
 
 The choice is pinned in `$XDG_RUNTIME_DIR/nvtour/<sha256(W)[:16]>` (fallback `~/.cache/nvtour/`).
-`nvtour attach [PID|SOCKET]` pins explicitly; `nvtour attach --clear` removes the pin.
+`nvtour attach [ID|PID|SOCKET]` pins explicitly; `nvtour attach --clear` removes the pin.
+
+### Which nvim: the nvtour ID
+
+Each nvim gets a short word (`otter`, `heron`, ...) that no other live nvim of yours has. When the agent
+cannot tell which nvim you use (exit 3), or before it asks, press `<leader>wi` in that nvim: it copies
+`Use nvtour nvim otter.` to the clipboard. Paste it to the agent; it runs `nvtour attach otter` and uses that
+nvim from then on (the pin of its workspace).
+
+- Each probe of the agent (`instances`, `attach`, any discovery) gives every live nvim an ID and the key, so no
+  plugin is needed. The ID is then there after the agent looked once.
+- To have the ID and the key from the start, add this line to `init.lua`, after `mapleader`
+  (`nvtour doctor` prints the path of your checkout):
+
+  ```lua
+  pcall(dofile, vim.fn.expand("~/projects/nvtour/nvtour/lua/nvtour_id.lua"))
+  ```
+
+- `nvtour instances` lists the ID first; `status` shows it in its last line; `:echo g:nvtour_id` shows it too.
+- The key is `g:nvtour_keys.id` (`""`: no key). A word is claimed with an exclusive create of
+  `$XDG_RUNTIME_DIR/nvtour/ids/<word>` (it holds the pid); the file is removed when nvim exits, and a file of a
+  dead nvim is taken over.
 
 <details>
 <summary><b>🐳 Using a host nvim from a container</b></summary>

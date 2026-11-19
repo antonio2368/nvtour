@@ -20,9 +20,20 @@ def lua_source() -> str:
     return resources.files("nvtour").joinpath("lua/nvtour.lua").read_text(encoding="utf-8")
 
 
+@cache
+def id_source() -> str:
+    """Return the Lua chunk that claims the nvtour ID of an nvim (it returns the ID)."""
+    return resources.files("nvtour").joinpath("lua/nvtour_id.lua").read_text(encoding="utf-8")
+
+
+def id_path() -> str:
+    """The path of the ID chunk, for a ``dofile`` in init.lua."""
+    return str(resources.files("nvtour").joinpath("lua/nvtour_id.lua"))
+
+
 def lua_version() -> str:
     """Version of the packaged runtime: a hash of its source, so any edit reloads it in nvim."""
-    return hashlib.sha1(lua_source().encode()).hexdigest()[:12]
+    return hashlib.sha1((lua_source() + id_source()).encode()).hexdigest()[:12]
 
 
 class Client:
@@ -86,8 +97,9 @@ class Client:
         version = lua_version()
         if self.loaded_version() != version:
             # Wrap the runtime so the chunk returns a plain string, not the module table; the version
-            # is passed as the chunk's first vararg.
-            self.exec_lua("local m = (function(...)\n" + lua_source() + "\nend)(...)\nreturn m.VERSION", version,
+            # is passed as the chunk's first vararg. The ID chunk runs first, so the runtime finds g:nvtour_id.
+            self.exec_lua("pcall(function()\n" + id_source() + "\nend)\n"
+                          "local m = (function(...)\n" + lua_source() + "\nend)(...)\nreturn m.VERSION", version,
                           phase="runtime load")
 
     def call(self, cmd: str, args: dict[str, Any] | None = None) -> dict[str, Any]:

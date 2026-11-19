@@ -14,10 +14,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
-from .client import HINT, Client
+from .client import HINT, Client, id_source
 from .errors import EXIT_NO_MATCH, EXIT_NO_NVIM, EXIT_RPC, NvtourError
 
 PROBE_LUA = """
+local ok, id = pcall(function()
+@ID_CHUNK@
+end)
 local bufs = {}
 for _, b in ipairs(vim.api.nvim_list_bufs()) do
   if vim.bo[b].buflisted then
@@ -27,8 +30,13 @@ for _, b in ipairs(vim.api.nvim_list_bufs()) do
 end
 local v = vim.version()
 return { pid = vim.fn.getpid(), cwd = vim.fn.getcwd(), version = { v.major, v.minor, v.patch },
-         buffers = bufs, tabpages = #vim.api.nvim_list_tabpages() }
+         buffers = bufs, tabpages = #vim.api.nvim_list_tabpages(), id = ok and id or "" }
 """
+
+
+def probe_lua() -> str:
+    """The probe; it also claims the nvtour ID of the nvim (DESIGN.md section 3, "nvtour ID")."""
+    return PROBE_LUA.replace("@ID_CHUNK@", id_source())
 
 SOCKET_RE = re.compile(r"nvim\.(\d+)\.\d+$")
 
@@ -46,6 +54,7 @@ class Instance:
     version: str = ""
     score: int = 0
     kind: str = ""
+    id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -124,7 +133,7 @@ def probe(path: str, timeout: float = 2.0) -> dict[str, Any] | None:
         mode = client.mode()
         if mode.get("blocking"):
             return {"blocked": True, "mode": mode.get("mode", "")}
-        info = client.exec_lua(PROBE_LUA, phase="probe")
+        info = client.exec_lua(probe_lua(), phase="probe")
     except NvtourError:
         return None
     finally:
@@ -160,7 +169,8 @@ def inspect_all(workspace: str, env: Mapping[str, str], timeout: float = 2.0) ->
         score, kind = score_instance(cwd, workspace, bufs)
         ver = ".".join(str(x) for x in info.get("version", []))
         out.append(
-            Instance(path, int(info.get("pid", pid or 0)), "live", cwd, bufs, int(info.get("tabpages", 0)), ver, score, kind)
+            Instance(path, int(info.get("pid", pid or 0)), "live", cwd, bufs, int(info.get("tabpages", 0)), ver, score, kind,
+                     str(info.get("id") or ""))
         )
     return out
 
@@ -176,7 +186,8 @@ def inspect_socket(path: str, workspace: str, timeout: float = 2.0) -> Instance:
     bufs = [str(b) for b in info.get("buffers", [])]
     score, kind = score_instance(cwd, workspace, bufs)
     ver = ".".join(str(x) for x in info.get("version", []))
-    return Instance(path, int(info.get("pid", 0)), "live", cwd, bufs, int(info.get("tabpages", 0)), ver, score, kind or "manual")
+    return Instance(path, int(info.get("pid", 0)), "live", cwd, bufs, int(info.get("tabpages", 0)), ver, score,
+                    kind or "manual", str(info.get("id") or ""))
 
 
 def unlink_stale_socket(path: str) -> bool:
@@ -192,12 +203,30 @@ def unlink_stale_socket(path: str) -> bool:
 
 
 def format_instances(instances: list[Instance]) -> str:
-    """One line per instance: ``pid  state  score  cwd (#buffers)``."""
+    """One line per instance: ``id  pid  state  score  cwd (#buffers)`` (``-`` for no ID)."""
     lines = []
     for i in instances:
         cwd = i.cwd or "-"
-        lines.append(f"{i.pid}  {i.state}  {i.score}  {cwd} ({len(i.buffers)})")
+        lines.append(f"{i.id or '-'}  {i.pid}  {i.state}  {i.score}  {cwd} ({len(i.buffers)})")
     return "\n".join(lines)
+
+
+ASK_ID = ("ask the user for the nvtour ID of their nvim (<leader>wi in nvim copies \"Use nvtour nvim <id>.\"), "
+          "then run: nvtour attach <id>")
+
+
+def live_table(instances: list[Instance]) -> str:
+    return "\n".join(f"  {i.id or '-'}  pid {i.pid}  score {i.score}  {i.cwd}" for i in instances if i.state == "live")
+
+
+def find_id(instances: list[Instance], name: str) -> Instance:
+    """The live instance with the nvtour ID ``name``, or exit 3 with the live instances."""
+    for i in instances:
+        if i.state == "live" and i.id == name:
+            return i
+    table = live_table(instances)
+    raise NvtourError(EXIT_NO_MATCH, f"no live nvim with the nvtour ID {name!r}"
+                      + (f"; live nvim instances:\n{table}" if table else "") + f"\n{ASK_ID}")
 
 
 def select(instances: list[Instance], workspace: str) -> Instance:
@@ -216,12 +245,8 @@ def select(instances: list[Instance], workspace: str) -> Instance:
     best = [i for i in live if i.score == top]
     if top > 0 and len(best) == 1:
         return best[0]
-    table = "\n".join(f"  pid {i.pid}  score {i.score}  {i.cwd}" for i in live)
     reason = "several instances match equally" if top > 0 else "no instance matches this workspace"
-    raise NvtourError(
-        EXIT_NO_MATCH,
-        f"{reason}; live nvim instances:\n{table}\nopen nvim in {workspace} or run: nvtour attach <pid>",
-    )
+    raise NvtourError(EXIT_NO_MATCH, f"{reason}; live nvim instances:\n{live_table(live)}\n{ASK_ID}")
 
 
 # ---------------------------------------------------------------------------

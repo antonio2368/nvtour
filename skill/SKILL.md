@@ -1,12 +1,18 @@
 ---
 name: nvtour
 description: >-
-  Give a visual, read-only walkthrough of code inside the user's running Neovim while explaining a bug or a concept in chat — jump, highlight, annotate with virtual-text notes, fold to the relevant parts, show read-only diffs and text diagrams (Mermaid/Graphviz) linked to the code, apply a whole tour from a TOML file, keep a step panel, read the places the user marked. Use when the user explicitly asks to explain, walk through, show, or visualize something "in nvim" / "in the editor". Also use it, without asking first, when the user asks about code ("this chunk", "this function", "here", "what does this do"), gives no file, line or pasted code, and "this" does not point to something earlier in the chat: read their nvim cursor or selection to find the location and answer in chat. Never edits files.
+  Give a visual, read-only walkthrough of code inside the user's running Neovim while explaining a bug or a concept in chat — jump, highlight, annotate with virtual-text notes, fold to the relevant parts, show read-only diffs and text diagrams (Mermaid/Graphviz) linked to the code, apply a whole tour from a TOML file, keep a step panel, read the places the user marked. Use when the user explicitly asks to explain, walk through, show, or visualize something "in nvim" / "in the editor". Also use it, without asking first, when the user asks about code ("this chunk", "this function", "here", "what does this do"), gives no file, line or pasted code, and "this" does not point to something earlier in the chat: read their nvim cursor or selection to find the location and answer in chat. Also use it when the user names an nvtour nvim ID ("Use nvtour nvim otter."). Never edits files.
 ---
 
 # nvtour
 
 `nvtour` drives the user's already-running Neovim from the shell. It never edits files and never starts nvim.
+
+## Which nvim (the nvtour ID)
+
+Each nvim has a short ID (`otter`). When the user says "Use nvtour nvim otter." (`<leader>wi` in nvim copies this line), run `nvtour attach otter` once. It pins that nvim for this workspace, so later commands use it without the ID. Do this before the steps below, in place of a plain `nvtour attach`.
+
+When `attach` (or any command) exits 3, its message lists the live nvims with their IDs and asks for the ID. Relay it to the user, wait for the ID, then run `nvtour attach <id>`. Do not pick an nvim yourself.
 
 ## Point and ask (no location given)
 

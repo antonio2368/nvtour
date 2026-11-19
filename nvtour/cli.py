@@ -16,7 +16,7 @@ import tomllib
 from typing import Any, Mapping, NoReturn
 
 from . import __version__, diagram, discover, gitutil, ranges
-from .client import Client, lua_version
+from .client import Client, id_path, lua_version
 from .errors import (
     EXIT_BAD_FILE,
     EXIT_NO_MATCH,
@@ -144,7 +144,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prune", action="store_true", help="unlink stale sockets")
 
     p = cmd("attach", "select and pin an instance")
-    p.add_argument("target", nargs="?", metavar="PID|SOCKET")
+    p.add_argument("target", nargs="?", metavar="ID|PID|SOCKET",
+                   help="the nvtour ID of the nvim (<leader>wi in nvim copies it), its pid, or its socket")
     p.add_argument("--clear", action="store_true", help="remove the pin")
 
     cmd("where", "show cursor, selection and visible range")
@@ -1004,6 +1005,8 @@ def format_status(res: dict[str, Any], workspace: str) -> str:
     if res.get("view") == "side":
         out.append(f"view: side ({res.get('range_style') or 'rules'}), card {'open' if res.get('card') else 'closed'}")
     out.append(f"keys: {format_keys(res.get('keys'))}")
+    if res.get("id"):
+        out.append(f"nvim: {res['id']} (the nvtour ID; <leader>wi copies it)")
     return "\n".join(out)
 
 
@@ -1186,7 +1189,10 @@ def run_attach(args: argparse.Namespace, workspace: str, env: Mapping[str, str])
         emit(args, {"ok": True, "cleared": removed}, "unpinned" if removed else "no pin set")
         return 0
     target = args.target
-    if target and not target.isdigit():
+    if target and re.fullmatch(r"[a-z]+[0-9]*", target) and not os.path.exists(target):
+        inst = discover.find_id(discover.inspect_all(workspace, env), target)
+        inst.kind = "by ID"
+    elif target and not target.isdigit():
         if not os.path.exists(target):
             raise NvtourError(EXIT_NO_NVIM, f"socket not found: {target}")
         inst = discover.inspect_socket(os.path.abspath(target), workspace, args.timeout)
@@ -1214,7 +1220,8 @@ def run_attach(args: argparse.Namespace, workspace: str, env: Mapping[str, str])
     except NvtourError as exc:
         print(f"warning: could not load the nvtour runtime: {exc.message}", file=sys.stderr)
     kind = inst.kind or "manual"
-    text = f"attached: pid {inst.pid}  socket {inst.socket}  cwd {inst.cwd}  ({kind})"
+    name = f"{inst.id}  " if inst.id else ""
+    text = f"attached: {name}pid {inst.pid}  socket {inst.socket}  cwd {inst.cwd}  ({kind})"
     emit(args, {"ok": True, **inst.to_dict(), "workspace": workspace}, text)
     return 0
 
@@ -1276,6 +1283,7 @@ def run_doctor(args: argparse.Namespace, workspace: str, env: Mapping[str, str])
         add(True if command else None, f"{program} (diagrams)", command or "not found (optional; needed for 'nvtour diagram')")
     add(True, "workspace", workspace)
     add(True, "runtime dirs scanned", ", ".join(discover.runtime_dirs(env)) or "(none)")
+    add(True, "nvtour ID in init.lua (optional)", f'pcall(dofile, "{id_path()}") after mapleader')
     insts = discover.inspect_all(workspace, env)
     live = [i for i in insts if i.state == "live"]
     stale = [i for i in insts if i.state == "stale"]
