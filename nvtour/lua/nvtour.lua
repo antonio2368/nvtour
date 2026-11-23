@@ -1261,6 +1261,35 @@ local function show_buf(win, buf)
 end
 
 ---------------------------------------------------------------------------
+-- The markdown of the card and the panel. part.INLINE_QUERY highlights `code`, **bold**, *emphasis*
+-- and the links to parts, [words](a). The other links stay as typed: the [k] of KeyInfo[k] is no
+-- shortcut link, so its brackets are not concealed. In part: a Lua chunk has at most 200 locals.
+part.INLINE_QUERY = [[
+(code_span) @markup.raw @nospell
+(emphasis) @markup.italic
+(strong_emphasis) @markup.strong
+(strikethrough) @markup.strikethrough
+[(backslash_escape) (hard_line_break)] @string.escape
+([(code_span_delimiter) (emphasis_delimiter)] @conceal (#set! conceal ""))
+(inline_link ["[" "]" "(" (link_destination) ")"] @markup.link (#set! conceal ""))
+(inline_link (link_text) @markup.link.label)
+]]
+
+--- Highlight `buf` with the markdown parser and part.INLINE_QUERY (the default queries when the
+--- inline parser does not know a node of it). Replaces a highlighter that a FileType autocmd started.
+function part.start_markdown(buf)
+  pcall(vim.treesitter.stop, buf)
+  local ok, parser = pcall(vim.treesitter.get_parser, buf, "markdown")
+  if not ok or not parser then
+    return
+  end
+  if not pcall(vim.treesitter.query.parse, "markdown_inline", part.INLINE_QUERY) then
+    pcall(vim.treesitter.start, buf, "markdown")
+    return
+  end
+  vim.treesitter.highlighter.new(parser, { queries = { markdown_inline = part.INLINE_QUERY } })
+end
+
 -- Panel
 ---------------------------------------------------------------------------
 
@@ -1300,6 +1329,7 @@ local function balance_side_diagram()
       return
     end
   end
+  part.start_markdown(buf)
 end
 
 local function panel_close(user)
@@ -2703,9 +2733,7 @@ function side.buf()
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "markdown"
   vim.bo[buf].modifiable = false
-  if not vim.treesitter.highlighter.active[buf] then
-    pcall(vim.treesitter.start, buf, "markdown") -- `code` in the note, conceal of the markers
-  end
+  part.start_markdown(buf) -- `code` in the note, conceal of the markers
   side.map_keys(buf)
   S.card.buf = buf
   return buf

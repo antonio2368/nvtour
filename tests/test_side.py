@@ -179,6 +179,31 @@ def test_keys_cycle_the_style_and_toggle_the_view(cli, nv, side):
     assert any("first" in virt_text(d["virt_lines"]) for d in details(nv, "a.txt") if d.get("virt_lines"))
 
 
+def test_card_conceals_only_the_inline_links(cli, nv, side):
+    """The [k] of KeyInfo[k] is no shortcut link: its brackets stay; a link to a part hides its markers."""
+    ok(cli("start", "Links"))
+    ok(cli("step", "a.txt:5-7", "--part", "6", "--note", "KeyInfo[k] is [the head](a) and `code`."))
+    dispatch(nv, "view", mode="side")
+    win, lines = card(nv)
+    buf = nv.api.win_get_buf(win)
+    row = next(i for i, line in enumerate(lines) if line.startswith("KeyInfo[k]"))
+    line = lines[row]
+
+    def concealed(col):
+        return nv.exec_lua(
+            "local buf, row, col = ... "
+            "vim.treesitter.get_parser(buf):parse(true) "
+            "for _, c in ipairs(vim.inspect_pos(buf, row, col).treesitter) do "
+            "if c.capture == 'conceal' or (c.metadata and c.metadata.conceal) then return true end end "
+            "return false",
+            buf, row, col,
+        )
+
+    assert not concealed(line.index("[k]")) and not concealed(line.index("[k]") + 2)
+    assert concealed(line.index("[the head]")) and concealed(line.index("](a)") + 2)
+    assert concealed(line.index("`code`"))
+
+
 def test_card_keys(cli, nv, side):
     tour(cli)
     dispatch(nv, "view", mode="side")
