@@ -132,7 +132,8 @@ Use this when the user asks about code ("this", "here", "this chunk") but gives 
 
 ## Sheets
 
-- Use this only when you also draw a `sheet` canvas for the same topic. nvtour never starts or changes a sheet by itself.
+- Do not link tour steps to sheet steps: the user finds the jumps between the tour and the sheet annoying. A tour and a sheet each stand alone. When a sheet exists for the topic, name it in a note ("Sheet `arch` shows the components"); the user switches to it. Use the links below only when the user asks for them.
+- nvtour never starts or changes a sheet by itself.
 - `--sheet SHEET#STEP` on `nvtour step` (or `edit`) links a tour step to a step of a sheet. When the user moves to that tour step, the viewer shows the sheet step. Example: ``nvtour step f.cpp:/void evict(/ --sheet arch#evict`` (`sheet = "arch#evict"` in a tour file).
 - Prefer a step id for STEP (`arch#evict`): numbers change when the sheet changes. 0 is the overview.
 - `nvtour start TITLE --sheet SHEET` sets the sheet of the tour; then `--sheet '#evict'` is enough. `nvtour edit N --sheet ''` removes a link.
