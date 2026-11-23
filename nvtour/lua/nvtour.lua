@@ -3531,10 +3531,10 @@ local anim = {
   NS = api.nvim_create_namespace("nvtour_fade"), -- the rows of the curtain and its NvtourFade
 }
 
---- Highlight the range of `step` for vim.g.nvtour_flash ms (default 300, 0 = off), so the eye
---- finds it after a jump.
-function anim.flash(step)
-  local ms = tonumber(vim.g.nvtour_flash) or 300
+--- Highlight the range of `step` for `ms` ms (default vim.g.nvtour_flash, else 300; 0 = off), so the
+--- eye finds it after a jump.
+function anim.flash(step, ms)
+  ms = ms or tonumber(vim.g.nvtour_flash) or 300
   if valid_buf(S.flash.buf) then
     api.nvim_buf_clear_namespace(S.flash.buf, S.ns_flash, 0, -1)
   end
@@ -6533,8 +6533,9 @@ local function selection_of(win, buf, mode)
 end
 
 --- Open `a.file` at line `a.line` (column `a.col`, 1-based) in the user's file window and make it
---- current: a link that the user clicked outside nvim. The buffer is a normal listed buffer, not a
---- tour buffer, so clear does not unlist it.
+--- current: a link that the user clicked outside nvim. Lines `a.line` to `a.end_line` (default
+--- `a.line`) flash for `a.flash_ms` ms (0 = off). The buffer is a normal listed buffer, not a tour
+--- buffer, so clear does not unlist it.
 H.open = function(a)
   local st = uv.fs_stat(a.file)
   if not st or st.type ~= "file" then
@@ -6561,7 +6562,11 @@ H.open = function(a)
   api.nvim_win_set_cursor(win, { line, col })
   api.nvim_set_current_win(win)
   vim.cmd("normal! zvzz")
-  return { ok = true, file = a.file, line = line, col = col + 1, winid = win }
+  local end_line = math.max(line, math.min(a.end_line or line, api.nvim_buf_line_count(buf)))
+  if a.line then
+    anim.flash({ buf = buf, l1 = line, l2 = end_line }, tonumber(a.flash_ms) or 0)
+  end
+  return { ok = true, file = a.file, line = line, end_line = end_line, col = col + 1, winid = win }
 end
 
 H.where = function()

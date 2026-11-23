@@ -67,6 +67,16 @@ def positive_float(text: str) -> float:
     return value
 
 
+def non_negative_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"must be a number >= 0: {text!r}")
+    return value
+
+
 def non_negative_int(text: str) -> int:
     try:
         value = int(text)
@@ -151,7 +161,9 @@ def build_parser() -> argparse.ArgumentParser:
     cmd("where", "show cursor, selection and visible range")
 
     p = cmd("open", "open FILE at a line in the user's file window and make it current (for clicked links)")
-    p.add_argument("spec", metavar="FILE[:LINE[:COL]]")
+    p.add_argument("spec", metavar="FILE[:LINE[-END][:COL]]")
+    p.add_argument("--flash", type=non_negative_float, default=2.0, metavar="SECONDS",
+                   help="highlight lines LINE to END (or LINE) for SECONDS (default 2, 0 = off)")
 
     p = cmd("marks", "show the places that the user marked (<leader>wm in nvim)")
     p.add_argument("--wait", type=positive_float, metavar="SECONDS",
@@ -1135,27 +1147,29 @@ def run_marks(args: argparse.Namespace, workspace: str, env: Mapping[str, str]) 
     return run_remote(args, workspace, env, sock)
 
 
-OPEN_SPEC_RE = re.compile(r"^(.*?)(?::(\d+))?(?::(\d+))?$")
+OPEN_SPEC_RE = re.compile(r"^(.*?)(?::(\d+)(?:-(\d+))?)?(?::(\d+))?$")
 
 
-def parse_open_spec(spec: str) -> tuple[str, int | None, int | None]:
-    """``FILE[:LINE[:COL]]`` -> (realpath, line, col); a FILE that exists as given wins over the split."""
+def parse_open_spec(spec: str) -> tuple[str, int | None, int | None, int | None]:
+    """``FILE[:LINE[-END][:COL]]`` -> (realpath, line, end, col); a FILE that exists as given wins over the split."""
     if os.path.isfile(spec):
-        return os.path.realpath(spec), None, None
+        return os.path.realpath(spec), None, None, None
     m = OPEN_SPEC_RE.match(spec)
-    path, line, col = m.group(1), m.group(2), m.group(3)
-    return os.path.realpath(path), int(line) if line else None, int(col) if col else None
+    path, line, end, col = m.group(1), m.group(2), m.group(3), m.group(4)
+    return (os.path.realpath(path), int(line) if line else None, int(end) if end else None,
+            int(col) if col else None)
 
 
 def run_open(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     """``open``: the workspace is the one of FILE (not of the cwd), so a link opens in the nvim of its
     project; the pin is used but never written."""
-    path, line, col = parse_open_spec(args.spec)
+    path, line, end, col = parse_open_spec(args.spec)
     if not os.path.isfile(path):
         raise NvtourError(EXIT_BAD_FILE, f"file not found: {path}")
     workspace = resolve_workspace(args.workspace, os.path.dirname(path))
     sock = pick_socket(args, workspace, env, save_pin=False)[0]
-    res = rpc(sock, args.timeout, "open", {"workspace": workspace, "file": path, "line": line, "col": col})
+    res = rpc(sock, args.timeout, "open", {"workspace": workspace, "file": path, "line": line, "end_line": end,
+                                           "col": col, "flash_ms": round(args.flash * 1000)})
     emit(args, res, f"opened {display_path(path, workspace)}:{res['line']}:{res['col']} (pid {res.get('pid')})", sock)
     return 0
 

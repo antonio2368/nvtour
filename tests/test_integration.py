@@ -1633,3 +1633,27 @@ def test_suggest_has_syntax_colours(cli, nv, sandbox):
         ok(cli("clear"))
         nv.command("silent! bwipeout! fix.lua")
         f.unlink()
+
+
+def open_flash(nv):
+    """The rows (1-based, first and last) of the open flash in the current buffer, or None."""
+    ns = nv.exec_lua("return vim.api.nvim_create_namespace('nvtour_flash')")
+    marks = nv.exec_lua(f"return vim.api.nvim_buf_get_extmarks(0, {ns}, 0, -1, {{details = true}})")
+    return [(m[1] + 1, m[3]["end_row"] + 1) for m in marks] or None
+
+
+def test_open_flashes_the_range_for_the_given_time(cli, nv, sandbox):
+    out = json.loads(ok(cli("--json", "open", f"{sandbox.ws / 'a.txt'}:10-14", "--flash", "0.3")))
+    assert out["line"] == 10 and out["end_line"] == 14
+    assert nv.current.window.cursor == (10, 0) and open_flash(nv) == [(10, 14)]
+    time.sleep(0.6)
+    assert open_flash(nv) is None
+
+
+def test_open_flashes_one_line_by_default_and_not_with_zero(cli, nv, sandbox):
+    ok(cli("open", f"{sandbox.ws / 'b.txt'}:7:3"))
+    assert nv.current.window.cursor == (7, 2) and open_flash(nv) == [(7, 7)]
+    ok(cli("open", f"{sandbox.ws / 'a.txt'}:20-25", "--flash", "0"))
+    assert open_flash(nv) is None
+    ok(cli("open", f"{sandbox.ws / 'a.txt'}:50-99"))  # END is clamped to the file
+    assert open_flash(nv) == [(50, 60)]
