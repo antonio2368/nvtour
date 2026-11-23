@@ -102,6 +102,13 @@ Use this when the user asks about code ("this", "here", "this chunk") but gives 
 - To read marks that are there already, run `nvtour marks` (`--json` has the whole text of a mark). A mark with `(lines deleted)` points at lines that the user deleted: use the saved text. A mark with `@REF` is on the file at that git ref: read `git show REF:PATH`.
 - The marks stay when you run `start` or `clear`: they belong to the user.
 
+## Questions from nvim (`[nvtour ask aXXXXXX]`)
+
+- A user message that starts with `[nvtour ask aXXXXXX]` is a question that the user asked in nvim (`<leader>wq`). It has the place (file, lines, the quoted text) and the current step of the tour. The text that you write in the chat is the answer: nvim shows it in its answers pane while you write.
+- Answer in the chat as usual. Do not run `nvtour` to show the answer (no `panel`, no notes for it): the pane shows it already. Give locations as `path:line` or `path:line-end` (relative to your cwd): the user opens them with `<CR>` in the pane.
+- A tour is still fine when it makes the answer easier to follow; say so in the text, because the pane shows only the text.
+- Never write the marker yourself.
+
 ## Writing notes
 
 - Note: readable cold. A one-line lead sentence, then short paragraphs split by blank lines; numbered lists for sequences, bullet lists for cases or outcomes. Explain what the names and values in the range mean, in several sentences when needed. Label: at most 6 words.

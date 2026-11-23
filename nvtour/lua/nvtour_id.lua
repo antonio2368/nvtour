@@ -12,6 +12,10 @@
 -- keeps it in `g:nvtour_id`, installs the key `<leader>wi` (`g:nvtour_keys.id`; "" for no key) that
 -- copies "Use nvtour nvim <id>." to the clipboard, and removes the file when nvim exits. A file whose
 -- pid is not a live nvim is stale and is taken over. Returns the ID.
+--
+-- It also installs the keys of the questions to pi (`g:nvtour_keys.ask`, default <leader>wq, normal and
+-- visual; `g:nvtour_keys.answers`, default <leader>wQ), so that they work before the runtime is loaded:
+-- they load it with `nvtour status` (`g:nvtour_cmd`, default "nvtour") when it is missing.
 
 local uv = vim.uv or vim.loop
 
@@ -140,27 +144,100 @@ local function copy()
   end
 end
 
-local function install_key()
-  local cfg = type(vim.g.nvtour_keys) == "table" and vim.g.nvtour_keys or {}
-  local lhs = cfg.id
-  if lhs == nil then
-    lhs = DEFAULT_KEY
+-- The keys of this chunk: they work before the runtime is loaded. The ask key loads the runtime
+-- (with `nvtour status`) when it is missing.
+local KEYS = {
+  { name = "id", lhs = DEFAULT_KEY, modes = { "n" }, desc = DESC },
+  {
+    name = "ask",
+    lhs = "<leader>wq",
+    modes = { "n", "x" },
+    desc = "nvtour ask: ask the pi agent about the cursor line or the selection",
+  },
+  {
+    name = "answers",
+    lhs = "<leader>wQ",
+    modes = { "n" },
+    desc = "nvtour answers: switch the right pane between the steps and the answers of pi",
+  },
+}
+
+--- Run `fn` with the runtime; load it first with the CLI when it is missing (asynchronous).
+local function with_runtime(fn)
+  if _G.nvtour and _G.nvtour.ask_key then
+    return fn()
   end
-  if type(lhs) ~= "string" or lhs == "" then
+  local cmd = type(vim.g.nvtour_cmd) == "string" and vim.g.nvtour_cmd or "nvtour"
+  if vim.fn.executable(cmd) == 0 or vim.v.servername == "" then
+    vim.notify("nvtour: the runtime is not loaded, and `" .. cmd .. "` cannot load it", vim.log.levels.WARN)
     return
   end
-  local cur = vim.fn.maparg(lhs, "n", false, true)
-  if type(cur) == "table" and cur.desc == DESC then
+  vim.system({ cmd, "--socket", vim.v.servername, "status" }, { text = true }, function(r)
+    vim.schedule(function()
+      if _G.nvtour and _G.nvtour.ask_key then
+        fn()
+      else
+        vim.notify("nvtour: cannot load the runtime: " .. vim.trim(r.stderr or ""), vim.log.levels.WARN)
+      end
+    end)
+  end)
+end
+
+local ACTIONS = {
+  id = copy,
+  ask = function()
+    local mode = vim.api.nvim_get_mode().mode
+    if _G.nvtour and _G.nvtour.ask_key then
+      return _G.nvtour.ask_key({ mode = mode })
+    end
+    local visual = mode == "v" or mode == "V" or mode == "\22"
+    if visual then
+      vim.cmd("normal! \27") -- the '< and '> marks keep the selection
+    end
+    with_runtime(function()
+      _G.nvtour.ask_key({ mode = "n", previous = visual })
+    end)
+  end,
+  answers = function()
+    with_runtime(function()
+      local res = _G.nvtour.dispatch("answers", { mode = "toggle" })
+      if not res.ok then
+        vim.notify(res.error, vim.log.levels.WARN)
+      end
+    end)
+  end,
+}
+
+--- Set key `k` in `mode` with `lhs` when it is free; ours already counts as set.
+local function install_key(k, mode, lhs)
+  local cur = vim.fn.maparg(lhs, mode, false, true)
+  if type(cur) == "table" and cur.desc == k.desc then
     return -- ours already (from init.lua, a probe or the runtime)
   end
-  if vim.fn.maparg(lhs, "n") ~= "" then
-    if not vim.g.nvtour_id_key_warned then
-      vim.g.nvtour_id_key_warned = true
-      vim.notify("nvtour: key " .. lhs .. " is already mapped; skipping 'id'", vim.log.levels.WARN)
+  if vim.fn.maparg(lhs, mode) ~= "" then
+    local flag = k.name == "id" and "nvtour_id_key_warned" or ("nvtour_" .. k.name .. "_key_warned")
+    if not vim.g[flag] then
+      vim.g[flag] = true
+      vim.notify("nvtour: key " .. lhs .. " is already mapped; skipping '" .. k.name .. "'", vim.log.levels.WARN)
     end
     return
   end
-  vim.keymap.set("n", lhs, copy, { desc = DESC, silent = true })
+  vim.keymap.set(mode, lhs, ACTIONS[k.name], { desc = k.desc, silent = true })
+end
+
+local function install_keys()
+  local cfg = type(vim.g.nvtour_keys) == "table" and vim.g.nvtour_keys or {}
+  for _, k in ipairs(KEYS) do
+    local lhs = cfg[k.name]
+    if lhs == nil then
+      lhs = k.lhs
+    end
+    if type(lhs) == "string" and lhs ~= "" then
+      for _, mode in ipairs(k.modes) do
+        install_key(k, mode, lhs)
+      end
+    end
+  end
 end
 
 local function release()
@@ -174,7 +251,7 @@ local function release()
 end
 
 local id = ensure()
-install_key()
+install_keys()
 vim.api.nvim_create_autocmd("VimLeavePre", {
   group = vim.api.nvim_create_augroup("nvtour_id", { clear = true }),
   callback = release,

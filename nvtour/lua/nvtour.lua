@@ -59,6 +59,9 @@ local function new_state()
     git = {}, -- [dir] = { at, top, sha, ref, linked }: the git state of a directory, for the card
     anims = {}, -- [win] = { finish }: the animation that runs in the window (see "Animation")
     animate = nil, -- true or false from the animate key; nil: vim.g.nvtour_animate
+    -- The questions to pi and their answers (see "Questions to pi"); they belong to the user, as the marks.
+    -- line_map: [line of the answers buffer] = { q = the question, head = true on its heading }.
+    asks = { list = {}, buf = nil, pinned = nil, line_map = {} },
   }
 end
 
@@ -238,11 +241,6 @@ local function is_normal_win(w)
   return valid_win(w) and api.nvim_win_get_config(w).relative == ""
 end
 
---- True for the read-only buffer of a step at a git ref.
-local function is_ref_buf(b)
-  return vim.b[b].nvtour_ref ~= nil
-end
-
 --- A normal window that shows a file buffer (not a terminal, quickfix, help, or the panel). The
 --- buffer of a step at a git ref counts as a file buffer.
 local function file_win(w)
@@ -250,7 +248,7 @@ local function file_win(w)
     return false
   end
   local b = api.nvim_win_get_buf(w)
-  return vim.bo[b].buftype == "" or is_ref_buf(b)
+  return vim.bo[b].buftype == "" or vim.b[b].nvtour_ref ~= nil -- a step at a git ref
 end
 
 local function usable_tour_win(w)
@@ -318,8 +316,6 @@ local function tour_win(buf, create)
   end
   return api.nvim_open_win(buf, false, { split = "left", win = anchor })
 end
-
-local DIAGRAM_SPLITS = { above = true, below = true, left = true, right = true, full = true }
 
 --- The window of a full diagram (split "full"): the only normal window of its own tab page.
 local function full_diagram_win()
@@ -454,6 +450,7 @@ end
 -- [words](a,c). The table also has the --expect texts: a Lua chunk has at most 200 local variables.
 local part = {
   NS = api.nvim_create_namespace("nvtour_parts"), -- the links in the card
+  DIAGRAM_SPLITS = { above = true, below = true, left = true, right = true, full = true }, -- diagram --split
 }
 
 --- The link to parts at or after `init` of `s` (at `init` only, with `anchored`): its start, end,
@@ -1261,6 +1258,9 @@ local function show_buf(win, buf)
 end
 
 ---------------------------------------------------------------------------
+-- Panel
+---------------------------------------------------------------------------
+
 -- The markdown of the card and the panel. part.INLINE_QUERY highlights `code`, **bold**, *emphasis*
 -- and the links to parts, [words](a). The other links stay as typed: the [k] of KeyInfo[k] is no
 -- shortcut link, so its brackets are not concealed. In part: a Lua chunk has at most 200 locals.
@@ -1290,8 +1290,33 @@ function part.start_markdown(buf)
   vim.treesitter.highlighter.new(parser, { queries = { markdown_inline = part.INLINE_QUERY } })
 end
 
--- Panel
----------------------------------------------------------------------------
+-- Questions to pi (see "Questions to pi", near the marks). Declared here: the answers share the
+-- window of the panel, on the right, and the user switches between the two.
+local ask = {}
+
+--- The window options of the right pane (the panel or the answers).
+function ask.win_opts(win)
+  local wo = vim.wo[win]
+  wo.winfixwidth = true
+  wo.wrap = true
+  wo.linebreak = true
+  wo.breakindent = true
+  wo.conceallevel = 2 -- hides the markdown markers (`code`, **bold**) of the summary and the footer
+  wo.concealcursor = "nc"
+  wo.number = false
+  wo.relativenumber = false
+  wo.signcolumn = "no"
+  wo.foldcolumn = "0"
+  wo.cursorline = true
+  wo.foldenable = false
+  wo.list = false
+end
+
+--- True when the right window (S.panel.win) shows the answers.
+function ask.shown()
+  local w = S.panel.win
+  return valid_win(w) and valid_buf(S.asks.buf) and api.nvim_win_get_buf(w) == S.asks.buf
+end
 
 local function ensure_panel_buf()
   if valid_buf(S.panel.buf) then
@@ -1304,6 +1329,7 @@ local function ensure_panel_buf()
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "markdown"
   vim.bo[buf].modifiable = false
+  part.start_markdown(buf)
   S.panel.buf = buf
   return buf
 end
@@ -1329,7 +1355,6 @@ local function balance_side_diagram()
       return
     end
   end
-  part.start_markdown(buf)
 end
 
 local function panel_close(user)
@@ -1346,7 +1371,9 @@ local function panel_close(user)
       balance_side_diagram()
     end
   end
-  S.panel.win = nil
+  if not ask.shown() then -- the window of the answers stays: they are not part of the tour
+    S.panel.win = nil
+  end
   if user then
     S.panel.user_closed = true
   end
@@ -1652,6 +1679,9 @@ local function map_panel_keys(buf)
   map("q", function()
     _G.nvtour.dispatch("panel", { toggle = true })
   end)
+  map("<Tab>", function() -- the answers to the questions to pi, in the same window
+    _G.nvtour.dispatch("answers", { mode = "show" })
+  end)
   map("K", function()
     local res = _G.nvtour.dispatch("peek", {}) -- the step of the line, anchored at the panel cursor
     if not res.ok then
@@ -1662,7 +1692,18 @@ local function map_panel_keys(buf)
   end)
 end
 
-local function panel_open()
+--- Open the panel. When the right window shows the answers, `force` (a key or command of the user)
+--- switches it to the panel; without it (the agent, the first step) the answers stay.
+local function panel_open(force)
+  if ask.shown() then
+    if force then
+      local buf = ensure_panel_buf()
+      api.nvim_win_set_buf(S.panel.win, buf)
+      map_panel_keys(buf)
+      render_panel()
+    end
+    return
+  end
   -- The panel lives in the tab of the tour window.
   local target = tour_win() or api.nvim_get_current_win()
   local tab = api.nvim_win_get_tabpage(target)
@@ -1680,20 +1721,7 @@ local function panel_open()
     win = api.nvim_open_win(buf, false, { split = "right", win = -1, width = width })
   end)
   S.panel.win = win
-  local wo = vim.wo[win]
-  wo.winfixwidth = true
-  wo.wrap = true
-  wo.linebreak = true
-  wo.breakindent = true
-  wo.conceallevel = 2 -- hides the markdown markers (`code`, **bold**) of the summary and the footer
-  wo.concealcursor = "nc"
-  wo.number = false
-  wo.relativenumber = false
-  wo.signcolumn = "no"
-  wo.foldcolumn = "0"
-  wo.cursorline = true
-  wo.foldenable = false
-  wo.list = false
+  ask.win_opts(win)
   map_panel_keys(buf)
   render_panel()
   balance_side_diagram()
@@ -4569,7 +4597,7 @@ local function reset(keep_panel)
     S.card.user_closed = false
   end
   for _, b in ipairs(api.nvim_list_bufs()) do
-    local keep = keep_panel and b == S.panel.buf
+    local keep = (keep_panel and b == S.panel.buf) or b == S.asks.buf -- the answers are the user's
     if not keep and valid_buf(b) and api.nvim_buf_get_name(b):match("^nvtour://") then
       pcall(api.nvim_buf_delete, b, { force = true })
     end
@@ -5985,7 +6013,7 @@ H.diagram = function(a)
   if #lines == 0 then
     fail("the diagram is empty", 6)
   end
-  if a.split and not DIAGRAM_SPLITS[a.split] then
+  if a.split and not part.DIAGRAM_SPLITS[a.split] then
     fail(("bad split %q: use above, below, left, right or full"):format(a.split), 2)
   end
   local d = S.diagrams[a.name]
@@ -6095,13 +6123,16 @@ H.panel = function(a)
       status = "hidden"
     else
       S.panel.user_closed = false
-      panel_open()
+      panel_open(true) -- the key of the user: also from the answers to the panel
       status = "shown"
     end
   else
     S.panel.user_closed = false
     panel_open()
     status = a.clear and "cleared" or (a.text ~= nil and "updated" or "shown")
+    if ask.shown() then
+      status = status .. " (the right window shows the answers to the user's questions: <Tab> there switches)"
+    end
   end
   render_panel()
   return { ok = true, status = status }
@@ -6182,7 +6213,7 @@ local function apply_tour(a)
         if #lines == 0 then
           fail("the diagram is empty", 6)
         end
-        if d.split and not DIAGRAM_SPLITS[d.split] then
+        if d.split and not part.DIAGRAM_SPLITS[d.split] then
           fail(("bad split %q: use above, below, left, right or full"):format(d.split), 2)
         end
         for _, s in ipairs(append and S.tour.steps or {}) do -- as 'diagram' does for a diagram that is replaced
@@ -6454,6 +6485,7 @@ H.status = function()
     keys = installed_keys(),
     mark_keys = next(S.mark_keys) and S.mark_keys or vim.empty_dict(),
     marks = #S.marks,
+    asks = ask.status(),
     workspace = S.workspace,
     version = M.VERSION,
   }
@@ -6735,6 +6767,777 @@ H.marks_count = function()
 end
 
 ---------------------------------------------------------------------------
+-- Questions to pi
+---------------------------------------------------------------------------
+
+-- The user asks a pi session a question about the cursor line or the selection (<leader>wq, from the
+-- ID chunk). The pi extension pi/nvtour-bridge.ts listens on <base>/pi/<pid>.sock. nvim connects,
+-- sends the question, and keeps the connection open: the bridge sends the answer back on it, line by
+-- line, while the agent writes. The answers are shown in the buffer nvtour://answers, in the right
+-- window, which also shows the panel: <Tab> (or <leader>wQ) switches between the two. The questions
+-- are in S.asks (Lua state only), like the marks: start and clear keep them.
+
+ask.DONE = { done = true, lost = true }
+ask.STATE = {
+  sending = "_sending the question to pi…_",
+  queued = "_waiting in the queue: the agent works on something else…_",
+  sent = "_sent: waiting for the agent…_",
+  reading = "_the agent works on the question…_",
+}
+ask.TIMEOUT_MS = 3000 -- connect and the first answer line of the bridge
+
+--- The directory of the bridges: <base>/pi, next to the pins and the IDs.
+function ask.dir()
+  local xdg = os.getenv("XDG_RUNTIME_DIR")
+  local base = (xdg and xdg ~= "") and (xdg .. "/nvtour") or (vim.fn.expand("~") .. "/.cache/nvtour")
+  return base .. "/pi"
+end
+
+--- The live bridges: { pid, cwd, socket, session_id }, by pid. A file whose pid is gone, or whose
+--- socket is gone, is skipped.
+function ask.bridges()
+  local out = {}
+  local dir = ask.dir()
+  local ok, handle = pcall(uv.fs_scandir, dir)
+  if not ok or not handle then
+    return out
+  end
+  while true do
+    local name = uv.fs_scandir_next(handle)
+    if not name then
+      break
+    end
+    if name:match("^%d+%.json$") then
+      local f = io.open(dir .. "/" .. name, "r")
+      local text = f and f:read("*a")
+      if f then
+        f:close()
+      end
+      local good, entry = pcall(vim.json.decode, text or "")
+      if good and type(entry) == "table" and type(entry.pid) == "number" and type(entry.socket) == "string" then
+        local alive = uv.kill(entry.pid, 0) == 0
+        local st = uv.fs_stat(entry.socket)
+        if alive and st and st.type == "socket" then
+          out[#out + 1] = {
+            pid = entry.pid,
+            cwd = type(entry.cwd) == "string" and entry.cwd or "",
+            socket = entry.socket,
+            session_id = type(entry.session_id) == "string" and entry.session_id or "",
+          }
+        end
+      end
+    end
+  end
+  table.sort(out, function(x, y)
+    return x.pid < y.pid
+  end)
+  return out
+end
+
+--- The bridge for a question at `place`: the session of the answer that it quotes, the pinned one
+--- (the user chose it), the only one, or the one whose cwd holds the file (else the cwd of nvim)
+--- with the longest path. nil when that is not one.
+function ask.choose(list, place)
+  local quoted = place and place.kind == "answer" and ask.find(place.of)
+  for _, pid in ipairs({ quoted and quoted.pid or false, S.asks.pinned or false }) do
+    for _, b in ipairs(list) do
+      if b.pid == pid then
+        return b
+      end
+    end
+  end
+  local file = place and place.file
+  if #list == 1 then
+    return list[1]
+  end
+  local path = file or vim.fn.getcwd()
+  local best, score, tie = nil, 0, false
+  for _, b in ipairs(list) do
+    local c = b.cwd
+    if c ~= "" and (path == c or path:sub(1, #c + 1) == c .. "/" or c == "/") then
+      if #c > score then
+        best, score, tie = b, #c, false
+      elseif #c == score then
+        tie = true
+      end
+    end
+  end
+  return (not tie) and best or nil
+end
+
+--- The question that has the line `l` of the answers buffer, and the lines of its paragraph.
+function ask.paragraph(buf, l)
+  local map = S.asks.line_map
+  local q = map[l] and map[l].q
+  local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
+  local l1, l2 = l, l
+  while l1 > 1 and (lines[l1 - 1] or "") ~= "" and map[l1 - 1] and map[l1 - 1].q == q and not map[l1 - 1].head do
+    l1 = l1 - 1
+  end
+  while (lines[l2 + 1] or "") ~= "" and map[l2 + 1] and map[l2 + 1].q == q and not map[l2 + 1].head do
+    l2 = l2 + 1
+  end
+  return q, l1, l2, vim.list_slice(lines, l1, l2)
+end
+
+--- The place of a question: the cursor line, the selection (`o.mode` is a visual mode; `o.previous`:
+--- the last selection, '< and '>), or the lines `o.range` = { l1, l2 }, in the current window. In the
+--- answers window: the paragraph of an answer (`of` is its question). nil for a window with no file.
+function ask.place(o)
+  local win = api.nvim_get_current_win()
+  local buf = api.nvim_win_get_buf(win)
+  local mode = o.mode or "n"
+  local sel
+  if o.range then
+    local l1, l2 = o.range[1], o.range[2]
+    sel = { l1 = l1, l2 = l2, kind = "line", text = api.nvim_buf_get_lines(buf, l1 - 1, math.min(l2, l1 + SEL.lines - 1), false) }
+    sel.truncated = #sel.text < l2 - l1 + 1
+  elseif SEL.kind[mode] or o.previous then
+    sel = selection_of(win, buf, o.previous and "n" or mode)
+  end
+  if buf == S.asks.buf then
+    local line = api.nvim_win_get_cursor(win)[1]
+    local q, l1, l2, text = ask.paragraph(buf, sel and sel.l1 or line)
+    if sel then
+      q, text = S.asks.line_map[sel.l1] and S.asks.line_map[sel.l1].q, sel.text
+      l1, l2 = sel.l1, sel.l2
+    end
+    if not q then
+      return nil
+    end
+    return { kind = "answer", of = q.id, l1 = l1, l2 = l2, text = text, ft = "markdown" }
+  end
+  local diagram = vim.b[buf].nvtour_diagram
+  if not (file_win(win) or (diagram and is_normal_win(win))) then
+    return nil
+  end
+  local file = api.nvim_buf_get_name(buf)
+  if file == "" then
+    return nil
+  end
+  local ref = vim.b[buf].nvtour_ref
+  local p = {
+    file = ref and ref.file or file,
+    ref = ref and ref.ref or nil,
+    diagram = diagram,
+    ft = vim.bo[buf].filetype,
+  }
+  if sel then
+    p.l1, p.l2, p.kind, p.text, p.truncated = sel.l1, sel.l2, sel.kind, sel.text, sel.truncated
+  else
+    local line = api.nvim_win_get_cursor(win)[1]
+    p.l1, p.l2, p.kind = line, line, "cursor"
+    p.text = api.nvim_buf_get_lines(buf, line - 1, line, false)
+    p.truncated = #(p.text[1] or "") > SEL.bytes
+    if p.truncated then
+      p.text = {}
+    end
+  end
+  return p
+end
+
+--- The current step of the tour, as the question cites it; nil when there is none.
+function ask.step()
+  local s = S.tour.steps[S.tour.current]
+  if not s then
+    return nil
+  end
+  return {
+    n = s.n,
+    total = #S.tour.steps,
+    title = S.tour.title,
+    role = s.role,
+    label = step_title(s),
+    file = s.file,
+    diagram = s.diagram,
+    ref = s.ref,
+    l1 = s.l1,
+    l2 = s.l2,
+    note = s.note,
+  }
+end
+
+--- `file` from `cwd` (the cwd of the pi session) when it is inside, else the full path.
+function ask.path(file, cwd)
+  if cwd and cwd ~= "" and file:sub(1, #cwd + 1) == cwd .. "/" then
+    return file:sub(#cwd + 2)
+  end
+  return file
+end
+
+function ask.lines_of(l1, l2)
+  return l1 == l2 and tostring(l1) or (l1 .. "-" .. l2)
+end
+
+--- A code fence that is longer than any run of backticks in `lines`.
+function ask.fence(lines)
+  local n = 3
+  for _, l in ipairs(lines) do
+    for run in l:gmatch("`+") do
+      n = math.max(n, #run + 1)
+    end
+  end
+  return ("`"):rep(n)
+end
+
+--- The text of the user message: the marker, the question, the place with its lines, the step.
+function ask.message(q, cwd)
+  local out = { ("[nvtour ask %s] %s"):format(q.id, q.question), "" }
+  local id = type(vim.g.nvtour_id) == "string" and vim.g.nvtour_id ~= "" and (" " .. vim.g.nvtour_id) or ""
+  out[#out + 1] = ("(Asked from nvim%s with the nvtour ask key. Your answer in the chat shows in the nvtour "
+    .. "answers pane of that nvim: write it as usual; file:line locations open from there.)"):format(id)
+  local p = q.place
+  if p then
+    out[#out + 1] = ""
+    if p.kind == "answer" then
+      out[#out + 1] = ("The user quotes your answer to %s:"):format(p.of)
+    else
+      local where = p.diagram and ("diagram " .. p.diagram) or ask.path(p.file, cwd)
+      local what = ({ cursor = "the cursor line", line = "the selected lines", char = "the selected text", block = "the selected block" })[p.kind] or p.kind
+      out[#out + 1] = ("Place: %s:%s (%s)%s:"):format(where, ask.lines_of(p.l1, p.l2), what, p.ref and (" at git ref " .. p.ref) or "")
+    end
+    local fence = ask.fence(p.text or {})
+    out[#out + 1] = fence .. (p.ft or "")
+    vim.list_extend(out, p.text or {})
+    out[#out + 1] = fence
+    if p.truncated then
+      out[#out + 1] = "(the quote is cut)"
+    end
+  end
+  local s = q.step
+  if s then
+    local where = s.diagram and ("diagram " .. s.diagram) or ask.path(s.file, cwd)
+    out[#out + 1] = ""
+    out[#out + 1] = ('The tour%s is at step %d/%d (%s) "%s": %s:%s%s.'):format(
+      (s.title and s.title ~= "") and (' "' .. s.title .. '"') or "", s.n, s.total, s.role or "info", s.label or "",
+      where, ask.lines_of(s.l1, s.l2), s.ref and (" at git ref " .. s.ref) or "")
+    if s.note and s.note ~= "" then
+      out[#out + 1] = "Its note:"
+      for _, l in ipairs(split_lines(s.note)) do
+        out[#out + 1] = "> " .. l
+      end
+    end
+  end
+  return table.concat(out, "\n")
+end
+
+function ask.find(id)
+  for _, q in ipairs(S.asks.list) do
+    if q.id == id then
+      return q
+    end
+  end
+end
+
+function ask.new_id()
+  if not ask.seeded then
+    math.randomseed(os.time() + vim.fn.getpid() * 7919)
+    ask.seeded = true
+  end
+  while true do
+    local id = ("a%06x"):format(math.random(0, 0xffffff))
+    if not ask.find(id) then
+      return id
+    end
+  end
+end
+
+--- The questions for `status`: how many, how many wait, the answers shown, the live bridges.
+function ask.status()
+  local waiting = 0
+  for _, q in ipairs(S.asks.list) do
+    if not ask.DONE[q.state] then
+      waiting = waiting + 1
+    end
+  end
+  return { count = #S.asks.list, waiting = waiting, shown = ask.shown(), bridges = #ask.bridges(), pinned = S.asks.pinned }
+end
+
+--- Send question `q` to `bridge`: one connection, kept open for the answer. The lines that come back
+--- go to _G.nvtour.ask_event (looked up at call time, so an upgraded runtime gets them).
+function ask.send(q, bridge, text)
+  local pipe = uv.new_pipe(false)
+  local timer = uv.new_timer()
+  local buffer, got = "", false
+  local function event(msg)
+    vim.schedule(function()
+      if _G.nvtour and _G.nvtour.ask_event then
+        _G.nvtour.ask_event(q.id, msg)
+      end
+    end)
+  end
+  local function close()
+    if not timer:is_closing() then
+      timer:stop()
+      timer:close()
+    end
+    if not pipe:is_closing() then
+      pipe:close()
+    end
+  end
+  timer:start(ask.TIMEOUT_MS, 0, function()
+    if not got then
+      close()
+      event({ closed = true, reason = "the pi session did not answer in time" })
+    end
+  end)
+  pipe:connect(bridge.socket, function(err)
+    if err then
+      close()
+      event({ closed = true, reason = "cannot connect to pi: " .. tostring(err) })
+      return
+    end
+    pipe:write(vim.json.encode({ cmd = "ask", args = { id = q.id, text = text, nvim = vim.g.nvtour_id } }) .. "\n")
+    pipe:read_start(function(rerr, chunk)
+      if rerr or not chunk then
+        close()
+        event({ closed = true, reason = rerr and ("the connection to pi failed: " .. tostring(rerr)) or "the connection to pi closed" })
+        return
+      end
+      buffer = buffer .. chunk
+      while true do
+        local nl = buffer:find("\n", 1, true)
+        if not nl then
+          break
+        end
+        local line = buffer:sub(1, nl - 1)
+        buffer = buffer:sub(nl + 1)
+        got = true
+        event({ line = line })
+      end
+    end)
+  end)
+  q.close = close
+end
+
+--- A line from the bridge (or the end of the connection) for question `id`.
+function M.ask_event(id, msg)
+  local q = ask.find(id)
+  if not q or ask.DONE[q.state] then
+    return
+  end
+  if msg.closed then
+    q.state, q.reason = "lost", msg.reason
+  else
+    local ok, m = pcall(vim.json.decode, msg.line or "")
+    if not ok or type(m) ~= "table" then
+      return
+    end
+    if m.ok == true then
+      q.state = m.queued and "queued" or "sent"
+    elseif m.ok == false then
+      q.state, q.reason = "lost", tostring(m.error)
+    elseif m.event == "started" then
+      q.state = "reading"
+    elseif m.event == "partial" and type(m.text) == "string" then
+      q.state, q.answer = "answering", m.text
+    elseif m.event == "answer" and type(m.text) == "string" then
+      q.state, q.answer = "done", m.text
+    elseif m.event == "lost" then
+      q.state, q.reason = "lost", tostring(m.reason or "no answer")
+    end
+  end
+  if ask.DONE[q.state] and q.close then
+    pcall(q.close)
+  end
+  ask.render()
+  if ask.DONE[q.state] and not ask.shown() then
+    local key = type(vim.g.nvtour_keys) == "table" and vim.g.nvtour_keys.answers or "<leader>wQ"
+    notify(("nvtour: %s %s (%s shows it)"):format(q.state == "done" and "pi answered" or "no answer to",
+      vim.fn.strcharpart(q.question, 0, 40), key))
+  end
+end
+
+function ask.buf()
+  if valid_buf(S.asks.buf) then
+    return S.asks.buf
+  end
+  local buf = api.nvim_create_buf(false, true)
+  api.nvim_buf_set_name(buf, "nvtour://answers")
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "markdown"
+  vim.bo[buf].modifiable = false
+  part.start_markdown(buf)
+  ask.map_keys(buf)
+  S.asks.buf = buf
+  return buf
+end
+
+--- "a.txt:3-5", "diagram flow:2", "the answer to a1b2c3d", or "".
+function ask.place_name(p)
+  if not p then
+    return ""
+  end
+  if p.kind == "answer" then
+    return "on the answer to " .. p.of
+  end
+  return (p.diagram and ("diagram " .. p.diagram) or relpath(p.file)) .. ":" .. ask.lines_of(p.l1, p.l2)
+end
+
+--- Draw the answers buffer: the questions in order, the oldest first, each with its answer.
+function ask.render()
+  local buf = ask.buf()
+  local lines = { "# Questions to pi", "" }
+  local map = {}
+  local hints = { "`<CR>` open a location" }
+  if #S.tour.steps > 0 then
+    hints[#hints + 1] = "`<Tab>` steps"
+  end
+  hints[#hints + 1] = "`q` close"
+  lines[#lines + 1] = table.concat(hints, " · ")
+  if #S.asks.list == 0 then
+    local key = type(vim.g.nvtour_keys) == "table" and vim.g.nvtour_keys.ask or "<leader>wq"
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = ("_No questions yet: `%s` asks about the cursor line or the selection._"):format(key)
+  end
+  for _, q in ipairs(S.asks.list) do
+    lines[#lines + 1] = ""
+    local head = { os.date("%H:%M", q.at) }
+    local place = ask.place_name(q.place)
+    if place ~= "" then
+      head[#head + 1] = place
+    end
+    if q.step then
+      head[#head + 1] = "step " .. q.step.n
+    end
+    lines[#lines + 1] = "## " .. table.concat(head, " · ")
+    map[#lines] = { q = q, head = true }
+    for _, l in ipairs(split_lines(q.question)) do
+      lines[#lines + 1] = "> " .. l
+      map[#lines] = { q = q, head = true }
+    end
+    lines[#lines + 1] = ""
+    local body
+    if q.state == "done" or (q.state == "answering" and q.answer ~= "") then
+      body = split_lines(q.answer)
+      if q.state == "answering" then
+        body[#body + 1] = ""
+        body[#body + 1] = "_…_"
+      end
+    elseif q.state == "lost" then
+      body = { ("_No answer: %s._"):format(q.reason or "unknown") }
+      if q.answer ~= "" then
+        body = vim.list_extend(split_lines(q.answer), { "", body[1] })
+      end
+    else
+      body = { ask.STATE[q.state] or q.state }
+    end
+    for _, l in ipairs(body) do
+      lines[#lines + 1] = l
+      map[#lines] = { q = q }
+    end
+  end
+  S.asks.line_map = map
+  vim.bo[buf].modifiable = true
+  api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  api.nvim_buf_clear_namespace(buf, S.ns_panel, 0, -1)
+  local last = S.asks.list[#S.asks.list]
+  if last then
+    local open = 0
+    for _, q in ipairs(S.asks.list) do
+      if not ask.DONE[q.state] then
+        open = open + 1
+      end
+    end
+    local label = ("  pi %s"):format(vim.fn.fnamemodify(last.cwd ~= "" and last.cwd or "/", ":t"))
+    if open > 0 then
+      label = label .. (" · %d waiting"):format(open)
+    end
+    api.nvim_buf_set_extmark(buf, S.ns_panel, 0, 0, { virt_text = { { label, "NvtourPanelProgress" } }, virt_text_pos = "eol" })
+  end
+  ask.scroll()
+end
+
+--- Keep the newest question in view while the user is not in the window: its heading at the top,
+--- or the end of its answer when the answer is longer than the window.
+function ask.scroll()
+  local win = S.panel.win
+  if not ask.shown() or win == api.nvim_get_current_win() then
+    return
+  end
+  local head, last
+  for l = api.nvim_buf_line_count(S.asks.buf), 1, -1 do
+    local m = S.asks.line_map[l]
+    if m and m.q == S.asks.list[#S.asks.list] then
+      last = last or l
+      if m.head and not (S.asks.line_map[l - 1] and S.asks.line_map[l - 1].head) then
+        head = l
+        break
+      end
+    end
+  end
+  if not head then
+    return
+  end
+  local height = api.nvim_win_get_height(win)
+  local top = head
+  if last - head + 1 > height then
+    top = last - height + 1
+  end
+  api.nvim_win_call(win, function()
+    vim.fn.winrestview({ topline = top, lnum = math.max(top, math.min(last, top + height - 1)), col = 0 })
+  end)
+end
+
+--- Show the answers in the right window: the window of the panel when it is open, else a new one.
+function ask.show()
+  local buf = ask.buf()
+  local w = S.panel.win
+  if valid_win(w) and (api.nvim_win_get_buf(w) == S.panel.buf or api.nvim_win_get_buf(w) == buf) then
+    api.nvim_win_set_buf(w, buf)
+  else
+    local target = tour_win() or api.nvim_get_current_win()
+    local width = math.max(40, math.min(70, math.floor(vim.o.columns * 0.3)))
+    api.nvim_win_call(target, function()
+      w = api.nvim_open_win(buf, false, { split = "right", win = -1, width = width })
+    end)
+    S.panel.win = w
+  end
+  ask.win_opts(w)
+  ask.render()
+end
+
+--- Close the window of the answers (not the only window).
+function ask.hide()
+  if not ask.shown() then
+    return
+  end
+  local w = S.panel.win
+  local others = 0
+  for _, x in ipairs(api.nvim_tabpage_list_wins(api.nvim_win_get_tabpage(w))) do
+    if x ~= w and is_normal_win(x) then
+      others = others + 1
+    end
+  end
+  if others > 0 or #api.nvim_list_tabpages() > 1 then
+    pcall(api.nvim_win_close, w, true)
+  end
+  S.panel.win = nil
+end
+
+--- The file and lines of a location `path:L[-E]` under (or else on) line `l`, column `col` (0-based)
+--- of the answers buffer, or of the heading of a question. A relative path is tried from the cwd of
+--- the pi session, the workspace and the cwd of nvim.
+function ask.location(l, col)
+  local m = S.asks.line_map[l]
+  if m and m.head then
+    local p = m.q.place
+    if p and p.file and not p.diagram then
+      return p.file, p.l1, p.l2
+    end
+    return nil
+  end
+  local text = api.nvim_buf_get_lines(S.asks.buf, l - 1, l, false)[1] or ""
+  local cwd = m and m.q.cwd or ""
+  local function resolve(path)
+    path = path:gsub("^~", vim.fn.expand("~"))
+    local tries = path:sub(1, 1) == "/" and { path } or { cwd .. "/" .. path, (S.workspace or "") .. "/" .. path, vim.fn.getcwd() .. "/" .. path }
+    for _, p in ipairs(tries) do
+      local st = uv.fs_stat(p)
+      if st and st.type == "file" then
+        return vim.fs.normalize(p)
+      end
+    end
+  end
+  local found, first = nil, nil
+  for s, path, l1, l2, e in text:gmatch("()([%w%._/~+-]+):(%d+)%-?(%d*)()") do
+    local file = resolve(path)
+    if file then
+      local hit = { file, tonumber(l1), tonumber(l2) or tonumber(l1) }
+      first = first or hit
+      if col + 1 >= s and col + 1 < e then
+        found = hit
+      end
+    end
+  end
+  local hit = found or first
+  if hit then
+    return hit[1], hit[2], hit[3]
+  end
+end
+
+function ask.map_keys(buf)
+  local function map(lhs, fn)
+    vim.keymap.set("n", lhs, fn, { buffer = buf, nowait = true, silent = true })
+  end
+  local function run(cmd, args)
+    local res = _G.nvtour.dispatch(cmd, args or {})
+    if not res.ok then
+      notify(res.error, vim.log.levels.WARN)
+    elseif res.message then
+      notify(res.message)
+    end
+  end
+  local function go()
+    run("answers_open", {})
+  end
+  map("<CR>", go)
+  map("<LeftRelease>", go)
+  map("q", function()
+    run("answers", { mode = "hide" })
+  end)
+  map("<Tab>", function()
+    run("answers", { mode = "toggle" })
+  end)
+end
+
+--- <CR> in the answers: open the location under the cursor in the file window.
+H.answers_open = function()
+  local win = api.nvim_get_current_win()
+  if api.nvim_win_get_buf(win) ~= S.asks.buf then
+    fail("answers_open: not in the answers window", 2)
+  end
+  local pos = api.nvim_win_get_cursor(win)
+  local file, l1, l2 = ask.location(pos[1], pos[2])
+  if not file then
+    return { ok = true, message = "nvtour: no file:line here" }
+  end
+  return H.open({ file = file, line = l1, end_line = l2, flash_ms = 2000 })
+end
+
+--- Show, hide or switch the answers. `toggle`: the answers -> the panel when there is a tour (else
+--- hide); anything else -> the answers.
+H.answers = function(a)
+  local mode = a.mode or "toggle"
+  if mode == "show" then
+    ask.show()
+  elseif mode == "hide" then
+    ask.hide()
+  elseif mode == "toggle" then
+    if ask.shown() then
+      if #S.tour.steps > 0 then
+        S.panel.user_closed = false
+        panel_open(true)
+      else
+        ask.hide()
+      end
+    else
+      ask.show()
+    end
+  elseif mode == "clear" then
+    for _, q in ipairs(S.asks.list) do
+      if q.close then
+        pcall(q.close)
+      end
+    end
+    local n = #S.asks.list
+    S.asks.list = {}
+    ask.render()
+    return { ok = true, shown = ask.shown(), count = n, message = ("nvtour: %d question(s) cleared"):format(n) }
+  else
+    fail("answers: bad mode " .. tostring(mode) .. " (show, hide, toggle, clear)", 2)
+  end
+  return { ok = true, shown = ask.shown() }
+end
+
+--- Ask `a.question` about `a.place` (nil: the cursor line of the current window; false: no place),
+--- with the current step of the tour. `a.bridge` is the pid of the pi session (else ask.choose);
+--- `a.pin` keeps it for the next questions.
+H.ask = function(a)
+  local question = vim.trim(type(a.question) == "string" and a.question or "")
+  if question == "" then
+    fail("ask: no question", 2)
+  end
+  local place = a.place
+  if place == nil or place == vim.NIL then
+    place = ask.place({ mode = "n" })
+  elseif place == false then
+    place = nil
+  end
+  local list = ask.bridges()
+  if #list == 0 then
+    fail("ask: no pi session with the nvtour bridge (pi/nvtour-bridge.ts) runs", 6)
+  end
+  local bridge
+  if a.bridge then
+    for _, b in ipairs(list) do
+      if b.pid == a.bridge then
+        bridge = b
+      end
+    end
+    if not bridge then
+      fail("ask: no live bridge with pid " .. tostring(a.bridge), 6)
+    end
+  else
+    bridge = ask.choose(list, place)
+    if not bridge then
+      local names = {}
+      for _, b in ipairs(list) do
+        names[#names + 1] = ("%d (%s)"):format(b.pid, b.cwd)
+      end
+      fail("ask: several pi sessions, choose one: " .. table.concat(names, ", "), 3)
+    end
+  end
+  if a.pin then
+    S.asks.pinned = bridge.pid
+  end
+  local q = {
+    id = ask.new_id(),
+    question = question,
+    place = place,
+    step = ask.step(),
+    at = os.time(),
+    state = "sending",
+    answer = "",
+    pid = bridge.pid,
+    cwd = bridge.cwd,
+  }
+  S.asks.list[#S.asks.list + 1] = q
+  ask.send(q, bridge, ask.message(q, bridge.cwd))
+  ask.show()
+  return { ok = true, id = q.id, bridge = bridge.pid, message = ("nvtour: asked pi %d (%s)"):format(bridge.pid, vim.fn.fnamemodify(bridge.cwd, ":t")) }
+end
+
+--- The ask key: take the place now (a visual selection ends), then ask for the question, and the
+--- pi session when more than one could take it. `o.mode`: the mode at the key; `o.previous`: the
+--- visual mode ended already (the runtime was loaded first), use the last selection.
+function M.ask_key(o)
+  o = o or {}
+  local mode = o.mode or api.nvim_get_mode().mode
+  local ok, place = pcall(ask.place, { mode = mode, previous = o.previous })
+  if not ok then
+    place = nil
+  end
+  if SEL.kind[mode] then
+    pcall(vim.cmd, "normal! \27")
+  end
+  local bridges = ask.bridges()
+  if #bridges == 0 then
+    notify("nvtour: no pi session with the nvtour bridge runs", vim.log.levels.WARN)
+    return
+  end
+  local function go(bridge, pin)
+    local prompt = ("Ask pi (%s)%s: "):format(vim.fn.fnamemodify(bridge.cwd, ":t"), place and (" about " .. ask.place_name(place)) or "")
+    vim.ui.input({ prompt = prompt }, function(text)
+      if text and vim.trim(text) ~= "" then
+        local res = _G.nvtour.dispatch("ask", { question = text, place = place or false, bridge = bridge.pid, pin = pin })
+        if not res.ok then
+          notify(res.error, vim.log.levels.WARN)
+        end
+      end
+    end)
+  end
+  local b = ask.choose(bridges, place)
+  if b then
+    go(b, false)
+    return
+  end
+  vim.ui.select(bridges, {
+    prompt = "Which pi session?",
+    format_item = function(x)
+      return ("%s  (pid %d)"):format(x.cwd, x.pid)
+    end,
+  }, function(choice)
+    if choice then
+      go(choice, true)
+    end
+  end)
+end
+
+---------------------------------------------------------------------------
 -- Dispatch
 ---------------------------------------------------------------------------
 
@@ -6887,6 +7690,19 @@ ucmd("NvtourAnimate", function(o)
 end, { nargs = "?", complete = function()
   return { "on", "off", "toggle" }
 end })
+ucmd("NvtourAsk", function(o)
+  if o.args == "" then
+    M.ask_key({ mode = "n", previous = o.range > 0 })
+    return { ok = true }
+  end
+  local place = o.range > 0 and ask.place({ range = { o.line1, o.line2 } }) or nil
+  return dispatch("ask", { question = o.args, place = place or (o.range > 0 and false or nil) })
+end, { nargs = "*", range = true })
+ucmd("NvtourAnswers", function(o)
+  return dispatch("answers", { mode = o.args ~= "" and o.args or "toggle" })
+end, { nargs = "?", complete = function()
+  return { "show", "hide", "toggle", "clear" }
+end })
 ucmd("NvtourFollow", function()
   local on = not follow.on()
   vim.g.nvtour_follow_cursor = on
@@ -6909,6 +7725,9 @@ if PREV_VERSION ~= nil and PREV_VERSION ~= M.VERSION then
   end
   if valid_buf(S.card.buf) then
     side.map_keys(S.card.buf)
+  end
+  if valid_buf(S.asks.buf) then
+    ask.map_keys(S.asks.buf)
   end
   for _, d in pairs(S.diagrams) do
     if valid_buf(d.buf) then

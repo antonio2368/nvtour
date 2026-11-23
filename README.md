@@ -559,6 +559,48 @@ The agent reads the marks with `nvtour marks`. The output looks like `where`:
 - `nvtour status` shows `marks: N` (`"marks": N` in `--json`; the text line only when N is more than 0).
 - A mark never writes a file buffer.
 
+### Questions to pi
+
+You can ask a pi session a question from nvim, and read the answer in
+nvim. Put the cursor on a line (or select lines or text) and press `<leader>wq`. nvim asks `Ask pi (<project>)
+about a.cpp:88-90:`. The question goes to pi as a user message, with the place, its text and the current step of
+the tour. pi answers in its chat as usual, and nvim shows the answer in the **answers pane** on the right, while
+the agent writes it.
+
+Install the bridge, a pi extension, once:
+
+```sh
+ln -s ~/projects/nvtour/pi/nvtour-bridge.ts ~/.pi/agent/extensions/nvtour-bridge.ts
+```
+
+- **The pane:** the answers use the window of the [panel](#-keys), on the right. `<Tab>` in the answers or in
+  the panel switches between the two, and so does `<leader>wQ` (from any window; with no tour it shows or
+  hides the answers). A question opens the answers; the focus stays where it was. The agent's commands
+  (`panel`, the first step of a tour) do not take the window from the answers.
+- **What the pane shows:** each question with its time, its place and the step, then the answer (or
+  `waiting in the queue`, `the agent works on the question`, the text so far, `No answer: <reason>`). The
+  newest question stays at the top while you are not in the pane; when its answer is longer than the pane,
+  its end stays in view.
+- **Locations:** `<CR>` (or a click) on a `file:line` or `file:line-end` of an answer opens it in your file
+  window and flashes the lines. On the heading of a question, it opens the place of the question. A relative
+  path is found from the cwd of the pi session.
+- **Ask about an answer:** `<leader>wq` in the answers pane quotes the paragraph under the cursor (or the
+  selection) as a part of that answer, and goes to the same pi session.
+- **Which pi session:** the bridge registers each interactive pi session (`$XDG_RUNTIME_DIR/nvtour/pi/`).
+  The question goes to the only one, else to the one whose cwd holds the file, else nvim asks you to choose
+  (and keeps the choice). A print or RPC run of pi (a subagent, `pi -p`) is never a target.
+- **While pi works:** the question waits in pi's queue (a follow-up) and the pane says so. In pi, `/nvtour`
+  shows the bridge and the questions that wait, and the footer shows `🧭 otter asks` while nvim waits.
+- **The answers are yours:** `clear` and `start` keep them, like the marks. `:NvtourAnswers clear` removes
+  them. They live in the nvim process only. If the pi session ends (or the agent writes no text), the
+  question shows `No answer`.
+- **Commands:** `:NvtourAsk [QUESTION]` asks (with a range, about those lines; without a question, it asks for
+  one), `:NvtourAnswers [show|hide|toggle|clear]`.
+- The keys are installed by the ID chunk (the `init.lua` line of [the nvtour ID](#which-nvim-the-nvtour-id)),
+  so they work before any `nvtour` command: the first press loads the runtime with `nvtour status`
+  (`vim.g.nvtour_cmd`, default `nvtour`). Change them with `ask` and `answers` in `vim.g.nvtour_keys`.
+- `nvtour status` shows `questions to pi: N (M waiting)`.
+
 ### Focus on the steps
 
 After a long tour in long files, run one command: `nvtour focus --steps [FILE] [--context N] [--dim]`.
@@ -802,11 +844,16 @@ is skipped. The tour keys are set when a tour starts and removed by `clear`. The
 | `<leader>wa` | turn the [animation](#animation) of jumps on or off |
 | `]r` / `[r` | focus the next / previous [part](#parts) of the current step (after the last one: no focus) |
 | `<leader>wm` / `<leader>wM` | mark the cursor line or the selection for the agent / the same, then ask for a comment (see [Marks](#marks)); normal and visual mode; always installed, also without a tour |
+| `<leader>wq` | ask pi about the cursor line or the selection; the answer shows on the right (see [Questions to pi](#questions-to-pi)); normal and visual mode |
+| `<leader>wQ` | switch the right window between the panel and the answers of pi |
 | `<leader>wi` | copy `Use nvtour nvim otter.` (the [nvtour ID](#which-nvim-the-nvtour-id) of this nvim), to tell the agent which nvim to use; installed by any probe of the agent, or by the `init.lua` line |
 | `<leader>wc` | clear everything |
 
 **In the panel:** `<CR>` or a click jumps to the step under the cursor (on a chapter line, a file name or a link
-line: the step after it), `K` peeks at that step, `q` closes the panel.
+line: the step after it), `K` peeks at that step, `<Tab>` shows the answers of pi, `q` closes the panel.
+
+**In the answers:** `<CR>` or a click opens the `file:line` under the cursor, `<Tab>` shows the panel, `q`
+closes the answers.
 
 **In the step card:** `<CR>` or a click on the Next or Previous block goes to that step, and on a link of the
 note to its [part](#parts) (the cursor goes into the code). The cursor on a link focuses its part. `q` hides
@@ -821,7 +868,8 @@ the card, so a drag still selects text.
 `:NvtourPrevChapter`, `:NvtourGoto N`, `:NvtourPanel`, `:NvtourClear`, `:NvtourPeek [N]` (see
 [Peek at a step](#follow-and-peek)), `:NvtourFollow` (turn [follow mode](#follow-and-peek) on or off),
 `:NvtourView [inline|side|toggle]`, `:NvtourCard`, `:NvtourRangeStyle [STYLE]` (see [Side view](#side-view)),
-`:NvtourAnimate [on|off|toggle]` (see [Animation](#animation)), `:NvtourMarksClear` (remove all [marks](#marks)).
+`:NvtourAnimate [on|off|toggle]` (see [Animation](#animation)), `:NvtourMarksClear` (remove all [marks](#marks)),
+`:NvtourAsk [QUESTION]`, `:NvtourAnswers [show|hide|toggle|clear]` (see [Questions to pi](#questions-to-pi)).
 
 **Quickfix:** the list `nvtour: <title>` works too (`:cnext`, `:cprev`), but it only moves the cursor. It does
 not change the current step of the tour.
@@ -1073,6 +1121,7 @@ The full design is in [`DESIGN.md`](DESIGN.md).
 ```sh
 pip install --user --break-system-packages -e '.[test]'
 pytest -n auto
+node --test pi/*.test.ts   # the pi bridge (Node 24 strips the types)
 ```
 
 Regenerate the images in `docs/`:

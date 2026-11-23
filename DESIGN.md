@@ -1346,6 +1346,7 @@ DEFAULT_KEYS = {
 
 The ID key (`id`, default `<leader>wi`) is not in `KEYS`: the ID chunk installs it, also without the runtime
 (§3, "nvtour ID"), and `clear` or a runtime upgrade does not remove it.
+The same holds for the keys of the questions to pi, `ask` (`<leader>wq`) and `answers` (`<leader>wQ`), §16.
 
 `peek` shows the full content of the step under the cursor in a float (§6, "Peek a step"). While the float
 is open, `<Esc>` and `q` are mapped (buffer-local) to close it; they are removed on close.
@@ -1359,7 +1360,8 @@ User commands (defined on load, always available): `:NvtourNext`, `:NvtourPrev`,
 `:NvtourPeek [N]` (peeks step N, default the step under the cursor; see "Peek a step"), `:NvtourFollow`
 (flips `vim.g.nvtour_follow_cursor` and says the new state; see "Follow the cursor"), `:NvtourMarksClear`
 (removes all marks and says how many; see §5, "Marks"), `:NvtourView [inline|side|toggle]`, `:NvtourCard`,
-`:NvtourRangeStyle [STYLE]` (see §6, "Side view") and `:NvtourAnimate [on|off|toggle]` (see §6, "Animation").
+`:NvtourRangeStyle [STYLE]` (see §6, "Side view"), `:NvtourAnimate [on|off|toggle]` (see §6, "Animation"),
+`:NvtourAsk [QUESTION]` and `:NvtourAnswers [show|hide|toggle|clear]` (see §16).
 
 The quickfix list also works (`:cnext`, `:cprev`, `:copen`); it moves the cursor only, not the
 current step.
@@ -1588,3 +1590,98 @@ One block per step as `step` prints it (`step N/T: file:L1-L2 [role] label` and 
 `  L1| text`), then `panel: N lines`, `chapters: N` and `jumped to step N` (`N` is 1 for a new tour; the
 line is left out with `--no-jump`). With `--check` each step line starts with `ok ` and the output ends
 with `check: N steps ok`. `--json` has the same data as fields (above).
+
+## 16. Questions to pi
+
+The user asks a pi session a question about the cursor line or the selection, and reads the answer in nvim.
+The deck reader (`~/projects/deck`, its DESIGN §9) does the same for a page; the rules of the capture are the
+same.
+
+```
+<leader>wq ─► nvtour.lua: place, step, vim.ui.input ──unix socket──► pi/nvtour-bridge.ts ──► pi.sendUserMessage
+                  ▲                                     (kept open)        │ ask-capture.ts: the text of the
+                  └───── {"event": "partial" | "answer" | "lost"} ◄────────┘ assistant messages after the marker
+```
+
+### Bridge (`pi/nvtour-bridge.ts`)
+
+- Linked into `~/.pi/agent/extensions/`. Only `ctx.mode == "tui"` is a bridge: a print, JSON or RPC run
+  registers nothing, so a question never goes to a background agent.
+- `session_start`: listen on `<base>/pi/<pid>.sock` (mode 600) and write `<base>/pi/<pid>.json` = `{pid,
+  session_id, cwd, socket, started}` atomically. `<base>` is `$XDG_RUNTIME_DIR/nvtour`, else
+  `~/.cache/nvtour` (the base of the pins and IDs). `session_shutdown` (also before a switch, a reload or a
+  fork): every open question gets `lost` "the pi session ended", then the files are removed.
+- One request per connection, one JSON line: `ping` → `{ok, session_id, cwd}`, then close. `ask` `{id, text,
+  nvim}`: `id` is `a` and 6 hex digits, `text` starts with `[nvtour ask <id>]` and has a question, the ID is
+  not open; else `{ok: false, code: 2, error}`. The answer is `{ok: true, id, queued}` and the connection
+  stays open. `pi.sendUserMessage(text)`, with `deliverAs: "followUp"` while the agent works (`queued`).
+- Events on that connection, one JSON line each: `{event: "started", id}` when the user message with the
+  marker ends (the agent has it), `{event: "partial", id, text}` (the answer so far, at most every 300 ms),
+  then `{event: "answer", id, text}` or `{event: "lost", id, reason}`, and the bridge closes the connection.
+  A connection that nvim closes is forgotten; the capture goes on and its answer goes nowhere.
+- The capture (`pi/ask-capture.ts`, no pi import at runtime): `message_end` of a user message whose text
+  starts with the marker opens it (and ends an earlier one). The answer is the text parts of the assistant
+  messages after it, joined by a blank line (no thinking, no tool calls). It ends at the next user
+  `message_start` or at `agent_end`. No text (an aborted run, tool calls only) is `lost` "the agent wrote no
+  text" at once: nvim waits on a connection, and nothing could answer it later.
+- The footer shows `🧭 <nvim IDs> asks` while questions are open. `/nvtour` shows the socket and the open
+  questions. `node --test pi/*.test.ts` tests the capture and the bridge with a fake pi.
+
+### Runtime (`ask` in `nvtour.lua`)
+
+- `S.asks = { list, buf, pinned, line_map }`. A question: `{ id, question, place, step, at, state, answer,
+  reason, pid, cwd, close }`. `state`: `sending`, `queued` or `sent` (the `ok` line), `reading` (`started`),
+  `answering` (`partial`), `done`, `lost`. Like the marks, the questions belong to the user: `start`,
+  `clear` and a reload keep them; `answers clear` removes them (and closes their connections).
+- **Place** (`ask.place`, taken at the key, before the prompt): in a file window or a diagram, the selection
+  (`selection_of`, the limits of `SEL`; with `previous`, the last one) or the cursor line, with `file`, `ref`,
+  `ft`, `kind` (`cursor`, `line`, `char`, `block`); `:'<,'>NvtourAsk Q` gives the range. In the answers buffer:
+  the selection, else the paragraph under the cursor of one answer, `kind = "answer"`, `of` = its question. In
+  another window (the panel, the card, a terminal): no place.
+- **Step** (`ask.step`): the current step (`n`, `total`, tour title, role, label, file or diagram, lines, ref,
+  note), or none.
+- **Message** (`ask.message`): `[nvtour ask <id>] <question>`, a line that says that the answer shows in nvim,
+  `Place: <path>:<lines> (<kind>)[ at git ref R]:` and the text in a fence (longer than any backtick run in
+  it; info string = filetype), or `The user quotes your answer to <id>:`; then `The tour "<title>" is at step
+  n/N (<role>) "<label>": <path>:<lines>.` and the note as `> ` lines. Paths are relative to the cwd of the pi
+  session when they are inside it.
+- **Bridge choice** (`ask.bridges`, `ask.choose`): the files `<base>/pi/*.json` whose pid is alive
+  (`kill(pid, 0)`) and whose socket exists. Then, in order: the session of the quoted answer, `S.asks.pinned`,
+  the only bridge, the bridge whose cwd holds the file of the place (else the cwd of nvim) with the longest
+  cwd. A tie or no match: the key uses `vim.ui.select` and pins the choice; `H.ask` without `bridge` fails
+  with exit 3. No bridge: exit 6.
+- **Send** (`ask.send`): `uv.new_pipe`, connect, write the `ask` line, `read_start`. Each line and the end
+  of the connection go through `vim.schedule` to `_G.nvtour.ask_event` (looked up at call time, so an
+  upgraded runtime gets them). No line within 3 s (`ask.TIMEOUT_MS`) or an end before `answer` is `lost`
+  with the reason. After `done` or `lost` later events are ignored. When the pane is not shown, `done` and
+  `lost` notify `nvtour: pi answered <question> (<leader>wQ shows it)`.
+- **Pane** (`nvtour://answers`, `nofile`, markdown, `part.start_markdown`): `# Questions to pi` (virt text:
+  `pi <cwd name> · N waiting`), a keys line, then per question `## HH:MM · <place> · step N`, the question as
+  `> ` lines, a blank line, and the answer (or the state in italics; the text so far with `…` after it).
+  `S.asks.line_map` maps lines to questions (`head` on the heading and the question). `clear` (`reset`) keeps
+  this buffer when it deletes the other `nvtour://` buffers.
+- **Window:** the answers use the right window `S.panel.win` (the panel's window options, `ask.win_opts`):
+  `ask.show` puts the buffer in it when it shows the panel or the answers, else opens a `split = "right",
+  win = -1` window with the width of the panel. `ask.shown()` is true when that window shows the answers;
+  `panel_shown()` stays true only for the panel buffer. `panel_open(force)`: when the answers are shown, only
+  `force` (the panel toggle of the user, `<Tab>`, `<leader>wQ`) switches to the panel; `nvtour panel` and the
+  first step keep the answers (the `panel` status says so). `panel_close` keeps `S.panel.win` while it shows the
+  answers. `ask.hide` closes the window unless it is the last one.
+- **Scroll** (`ask.scroll`, after each render, only when the pane is not the current window): the heading of
+  the newest question at the top; when its block is higher than the window, the end of the block at the bottom.
+- **Keys:** in the answers, `<CR>` and `<LeftRelease>` (`H.answers_open`): on the heading, the place of the
+  question; else the `path:L[-E]` under the cursor, else the first one of the line, whose file exists from
+  the cwd of the pi session, the workspace or the cwd of nvim; it runs `H.open` with a 2 s flash. `<Tab>`:
+  `answers toggle`. `q`: hide. In the panel, `<Tab>`: `answers show`.
+- `H.answers { mode }`: `show`, `hide`, `toggle` (the answers shown: the panel when there is a tour, else hide;
+  else show), `clear`. `H.ask { question, place, bridge, pin }`: `place` nil is the cursor line of the current
+  window, `false` is none. `status` has `asks = { count, waiting, shown, bridges, pinned }`.
+- **Keys of the ID chunk:** `ask` (`<leader>wq`, normal and visual) and `answers` (`<leader>wQ`) in
+  `g:nvtour_keys`, with the rules of the `id` key (free only, one warning, `desc` marks ours). They are in
+  the ID chunk, not in `KEYS`, so that they work from `init.lua` before the runtime: a press without
+  `_G.nvtour` ends a visual selection (the `'<` `'>` marks keep it), runs `nvtour --socket v:servername status`
+  (`g:nvtour_cmd`) with `vim.system`, then calls `M.ask_key({ previous = true })`.
+- User commands: `:NvtourAsk [QUESTION]` (with a range: those lines; without a question: the key's prompt),
+  `:NvtourAnswers [show|hide|toggle|clear]`.
+- Locals: the main chunk is at the limit of 200 local variables; everything of this section is in the table
+  `ask` (declared before the panel code).

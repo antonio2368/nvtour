@@ -1012,6 +1012,10 @@ def format_status(res: dict[str, Any], workspace: str) -> str:
         out.append("follow: on")
     if res.get("marks"):
         out.append(f"marks: {res['marks']}")
+    asks = res.get("asks") or {}
+    if asks.get("count") or asks.get("shown"):
+        shown = ", answers shown" if asks.get("shown") else ""
+        out.append(f"questions to pi: {asks.get('count', 0)} ({asks.get('waiting', 0)} waiting{shown})")
     panel = res.get("panel") or {}
     out.append(f"panel: {'open' if panel.get('open') else 'closed'}   diff tabs: {res.get('diff_tabs', 0)}")
     if res.get("view") == "side":
