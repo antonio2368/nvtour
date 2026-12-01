@@ -1608,10 +1608,20 @@ same.
 - Linked into `~/.pi/agent/extensions/`. Only `ctx.mode == "tui"` is a bridge: a print, JSON or RPC run
   registers nothing, so a question never goes to a background agent.
 - `session_start`: listen on `<base>/pi/<pid>.sock` (mode 600) and write `<base>/pi/<pid>.json` = `{pid,
-  session_id, cwd, socket, started}` atomically. `<base>` is `$XDG_RUNTIME_DIR/nvtour`, else
+  name, session_id, cwd, socket, started}` atomically. `<base>` is `$XDG_RUNTIME_DIR/nvtour`, else
   `~/.cache/nvtour` (the base of the pins and IDs). `session_shutdown` (also before a switch, a reload or a
   fork): every open question gets `lost` "the pi session ended", then the files are removed.
-- One request per connection, one JSON line: `ping` → `{ok, session_id, cwd}`, then close. `ask` `{id, text,
+- **Name** (`claimName`): a star (`vega`; `NAMES`, not the animals and plants of the nvim and reader IDs),
+  claimed with an exclusive create of `<base>/pi/names/<star>` that holds the pid. A star is free when its file
+  is missing or its pid is not alive (a file without a pid is free after 5 s); after all stars, `vega2`, ...
+  The star that holds our pid is ours already: a new session, a resume, a fork and a reload (a new extension
+  instance in the same process) keep the name. `session_shutdown` with `reason: "quit"` releases it. The footer
+  shows it all the time: `🧭 vega`, `🧭 vega · otter asks` while nvim waits.
+- **Driver:** `session_start` sets `process.env.NVTOUR_PI = <pid>`. The bash tool passes `process.env` to its
+  commands, so each `nvtour` command of the agent has it. `Client.call` (`driver_pid`) sends `{pi = <pid>}` as
+  the third argument of `dispatch` when `<base>/pi/<pid>.json` exists. A subagent inherits the variable of its
+  parent session, and that is the session that the user talks to.
+- One request per connection, one JSON line: `ping` → `{ok, session_id, cwd, name}`, then close. `ask` `{id, text,
   nvim}`: `id` is `a` and 6 hex digits, `text` starts with `[nvtour ask <id>]` and has a question, the ID is
   not open; else `{ok: false, code: 2, error}`. The answer is `{ok: true, id, queued}` and the connection
   stays open. `pi.sendUserMessage(text)`, with `deliverAs: "followUp"` while the agent works (`queued`).
@@ -1624,13 +1634,12 @@ same.
   messages after it, joined by a blank line (no thinking, no tool calls). It ends at the next user
   `message_start` or at `agent_end`. No text (an aborted run, tool calls only) is `lost` "the agent wrote no
   text" at once: nvim waits on a connection, and nothing could answer it later.
-- The footer shows `🧭 <nvim IDs> asks` while questions are open. `/nvtour` shows the socket and the open
-  questions. `node --test pi/*.test.ts` tests the capture and the bridge with a fake pi.
+- `/nvtour` shows the name, the socket and the open questions. `node --test pi/*.test.ts` tests the capture and the bridge with a fake pi.
 
 ### Runtime (`ask` in `nvtour.lua`)
 
-- `S.asks = { list, buf, pinned, line_map }`. A question: `{ id, question, place, step, at, state, answer,
-  reason, pid, cwd, close }`. `state`: `sending`, `queued` or `sent` (the `ok` line), `reading` (`started`),
+- `S.asks = { list, buf, pinned, line_map, driver, pinned_seq, driver_seq, seq }`. A question: `{ id,
+  question, place, step, at, state, answer, reason, pid, name, cwd, close }`. `state`: `sending`, `queued` or `sent` (the `ok` line), `reading` (`started`),
   `answering` (`partial`), `done`, `lost`. Like the marks, the questions belong to the user: `start`,
   `clear` and a reload keep them; `answers clear` removes them (and closes their connections).
 - **Place** (`ask.place`, taken at the key, before the prompt): in a file window or a diagram, the selection
@@ -1646,10 +1655,13 @@ same.
   n/N (<role>) "<label>": <path>:<lines>.` and the note as `> ` lines. Paths are relative to the cwd of the pi
   session when they are inside it.
 - **Bridge choice** (`ask.bridges`, `ask.choose`): the files `<base>/pi/*.json` whose pid is alive
-  (`kill(pid, 0)`) and whose socket exists. Then, in order: the session of the quoted answer, `S.asks.pinned`,
-  the only bridge, the bridge whose cwd holds the file of the place (else the cwd of nvim) with the longest
-  cwd. A tie or no match: the key uses `vim.ui.select` and pins the choice; `H.ask` without `bridge` fails
-  with exit 3. No bridge: exit 6.
+  (`kill(pid, 0)`) and whose socket exists. Then, in order: the session of the quoted answer; `S.asks.pinned`
+  (the user chose it in the menu, `ask.pin`) and `S.asks.driver` (`dispatch` got `meta.pi`, `ask.drive`), the
+  later one first (`pinned_seq`, `driver_seq` from the counter `seq`); the only bridge; the bridge whose cwd holds the file of the place (else the cwd of nvim) with the longest
+  cwd. A tie or no match: the key uses `vim.ui.select` (`<name> <cwd>`, in pid order) and pins the choice;
+  `H.ask` without `bridge` fails with exit 3. No bridge: exit 6. `ask.label`: `vega (nvtour)` (the name and
+  the last part of the cwd; an old bridge without a name: the cwd part only), in the prompt, the notification
+  and the heading of the pane.
 - **Send** (`ask.send`): `uv.new_pipe`, connect, write the `ask` line, `read_start`. Each line and the end
   of the connection go through `vim.schedule` to `_G.nvtour.ask_event` (looked up at call time, so an
   upgraded runtime gets them). No line within 3 s (`ask.TIMEOUT_MS`) or an end before `answer` is `lost`
@@ -1674,8 +1686,8 @@ same.
   the cwd of the pi session, the workspace or the cwd of nvim; it runs `H.open` with a 2 s flash. `<Tab>`:
   `answers toggle`. `q`: hide. In the panel, `<Tab>`: `answers show`.
 - `H.answers { mode }`: `show`, `hide`, `toggle` (the answers shown: the panel when there is a tour, else hide;
-  else show), `clear`. `H.ask { question, place, bridge, pin }`: `place` nil is the cursor line of the current
-  window, `false` is none. `status` has `asks = { count, waiting, shown, bridges, pinned }`.
+  else show), `clear`. `H.ask { question, place, bridge, pin }`: `bridge` is a pid or a name; `place` nil is the cursor line of the current
+  window, `false` is none. `status` has `asks = { count, waiting, shown, bridges, pinned, driver }`.
 - **Keys of the ID chunk:** `ask` (`<leader>wq`, normal and visual) and `answers` (`<leader>wQ`) in
   `g:nvtour_keys`, with the rules of the `id` key (free only, one warning, `desc` marks ours). They are in
   the ID chunk, not in `KEYS`, so that they work from `init.lua` before the runtime: a press without

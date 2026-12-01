@@ -17,7 +17,7 @@ REPO = Path(__file__).resolve().parent.parent
 
 def clean_env(runtime: Path) -> dict[str, str]:
     """Environment that cannot reach the real nvim instances."""
-    env = {k: v for k, v in os.environ.items() if k not in ("NVIM", "NVTOUR_SOCKET", "NVIM_LISTEN_ADDRESS")}
+    env = {k: v for k, v in os.environ.items() if k not in ("NVIM", "NVTOUR_SOCKET", "NVIM_LISTEN_ADDRESS", "NVTOUR_PI")}
     env["XDG_RUNTIME_DIR"] = str(runtime)
     env["NVTOUR_RUNTIME_ONLY"] = "1"
     env["PYTHONPATH"] = str(REPO)

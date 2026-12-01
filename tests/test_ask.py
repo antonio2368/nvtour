@@ -22,7 +22,7 @@ class FakeBridge:
     """A unix socket like pi/nvtour-bridge.ts: it records each request and answers with `script`, a list
     of (delay in seconds, JSON object or None to close)."""
 
-    def __init__(self, runtime: Path, cwd: str, pid: int | None = None, script=None):
+    def __init__(self, runtime: Path, cwd: str, pid: int | None = None, script=None, name: str | None = None):
         self.dir = runtime / "nvtour" / "pi"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.pid = pid or os.getpid()
@@ -35,7 +35,10 @@ class FakeBridge:
             os.unlink(self.sock_path)
         self.server.bind(self.sock_path)
         self.server.listen(4)
-        self.registry.write_text(json.dumps({"pid": self.pid, "cwd": cwd, "socket": self.sock_path, "session_id": "s1"}))
+        entry = {"pid": self.pid, "cwd": cwd, "socket": self.sock_path, "session_id": "s1"}
+        if name is not None:
+            entry["name"] = name
+        self.registry.write_text(json.dumps(entry))
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
 
@@ -93,7 +96,8 @@ def ui(nv, cli):
     nv.exec_lua("vim.notify = _G.old_notify; vim.ui.input = _G.old_input")
     nv.exec_lua(
         "_G.nvtour.dispatch('answers', { mode = 'clear' }); _G.nvtour.dispatch('answers', { mode = 'hide' }); "
-        "_G.nvtour.state.asks.pinned = nil; _G.nvtour.dispatch('clear', {})"
+        "local a = _G.nvtour.state.asks; a.pinned, a.driver, a.pinned_seq, a.driver_seq = nil, nil, 0, 0; "
+        "_G.nvtour.dispatch('clear', {})"
     )
 
 
@@ -151,7 +155,7 @@ def test_ask_key_sends_the_cursor_line_and_shows_the_answer(nv, cli, ui, bridge,
     assert text.startswith(f"[nvtour ask {qid}] what does this do?\n")
     assert "Place: a.txt:3 (the cursor line):\n```text\nline 3 of a\n```" in text
     assert "tour" not in text.split("Place:")[1]  # no tour, no step
-    assert nv.exec_lua("return _G.prompts")[0].startswith("Ask pi (ws) about a.txt:3")
+    assert nv.exec_lua("return _G.prompts")[0].startswith("Ask pi ws about a.txt:3")
     lines = answers_lines(nv)
     assert lines[0] == "# Questions to pi"
     assert any(line.startswith("## ") and line.endswith("· a.txt:3") for line in lines)
@@ -312,3 +316,52 @@ def test_the_ask_key_loads_the_runtime_when_it_is_missing(nv, cli, ui, bridge, s
         wait_state(nv, "done")
     finally:
         nv.exec_lua("vim.g.nvtour_cmd = nil; if not _G.nvtour then _G.nvtour = _G.saved_nvtour end")
+
+
+def test_the_session_that_drives_nvim_is_asked_and_the_menu_shows_the_names(nv, cli, ui, bridge, sandbox):
+    """Two sessions in the same cwd: the one whose `nvtour` command ran last (NVTOUR_PI) gets the
+    question with no menu; a choice in the menu later wins over it, and a newer command wins again."""
+    mine = bridge(pid=os.getpid(), name="vega")
+    twin = bridge(pid=os.getppid(), name="rigel")
+    nv.command("edit a.txt")
+    nv.exec_lua(
+        "_G.old_select = vim.ui.select; _G.labels = nil; vim.ui.select = function(items, o, cb) "
+        "_G.labels = vim.tbl_map(o.format_item, items); cb(items[2]) end"
+    )
+    try:
+        ok(cli("status", env_extra={"NVTOUR_PI": str(twin.pid)}))
+        assert nv.exec_lua("return _G.nvtour.state.asks.driver") == twin.pid
+        nv.exec_lua("_G.answer_text = 'one'")
+        press(nv, ASK)
+        wait_state(nv, "done")
+        assert len(twin.requests) == 1 and mine.requests == [] and nv.exec_lua("return _G.labels") is None
+        assert nv.exec_lua("return _G.prompts")[-1].startswith("Ask pi rigel (ws)")
+        assert "pi rigel (ws)" in nv.exec_lua(
+            "local b = vim.fn.bufnr('nvtour://answers'); local m = vim.api.nvim_buf_get_extmarks(b, -1, {0, 0}, {0, -1}, "
+            "{ details = true }); return m[1] and m[1][4].virt_text[1][1] or ''"
+        )
+        # An unknown or a dead pid in NVTOUR_PI is no driver: the menu shows the names.
+        nv.exec_lua("_G.nvtour.state.asks.driver = nil")
+        ok(cli("status", env_extra={"NVTOUR_PI": "999999999"}))
+        assert nv.exec_lua("return _G.nvtour.state.asks.driver") is None
+        nv.exec_lua("_G.answer_text = 'two'")
+        press(nv, ASK)
+        wait_state(nv, "done")
+        labels = nv.exec_lua("return _G.labels")
+        assert [x.split()[0] for x in labels] == ["vega", "rigel"] if mine.pid < twin.pid else ["rigel", "vega"]
+        chosen = max(mine, twin, key=lambda x: x.pid)  # items[2]: the bridges are in pid order
+        assert nv.exec_lua("return _G.nvtour.state.asks.pinned") == chosen.pid
+        # The pin is newer than the driver; a newer command of the other session wins again.
+        other = min(mine, twin, key=lambda x: x.pid)
+        ok(cli("status", env_extra={"NVTOUR_PI": str(other.pid)}))
+        before = len(other.requests)
+        nv.exec_lua("_G.labels = nil; _G.answer_text = 'three'")
+        press(nv, ASK)
+        wait_state(nv, "done")
+        assert len(other.requests) == before + 1 and nv.exec_lua("return _G.labels") is None
+        # `bridge` can be the name.
+        res = nv.exec_lua("return _G.nvtour.dispatch('ask', { question = 'q', bridge = 'rigel' })")
+        assert res["ok"] and res["name"] == "rigel", res
+        wait_state(nv, "done")
+    finally:
+        nv.exec_lua("vim.ui.select = _G.old_select")

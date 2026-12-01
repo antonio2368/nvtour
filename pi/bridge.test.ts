@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { AskCapture, assistantText, type Message, type Sink, userText } from "./ask-capture.ts";
-import nvtourBridge from "./nvtour-bridge.ts";
+import nvtourBridge, { claimName, NAMES, releaseName } from "./nvtour-bridge.ts";
 
 const user = (text: string): Message => ({ role: "user", content: text });
 const assistant = (...parts: Array<{ type: string; text?: string }>): Message => ({ role: "assistant", content: parts });
@@ -137,9 +137,12 @@ test("the bridge registers, takes a question, and streams the answer to the conn
 		const entry = JSON.parse(fs.readFileSync(registry, "utf8"));
 		assert.equal(entry.cwd, "/work");
 		assert.equal(entry.session_id, "s1");
+		assert.ok(NAMES.includes(entry.name), entry.name);
+		assert.equal(process.env.NVTOUR_PI, String(process.pid));
+		assert.equal(status.at(-1), `🧭 ${entry.name}`);
 
 		const ping = lines(entry.socket, { cmd: "ping" });
-		assert.deepEqual(await ping.got(), [{ ok: true, session_id: "s1", cwd: "/work" }]);
+		assert.deepEqual(await ping.got(), [{ ok: true, session_id: "s1", cwd: "/work", name: entry.name }]);
 
 		const bad = lines(entry.socket, { cmd: "ask", args: { id: "a123456", text: "[nvtour ask a000000] x" } });
 		assert.equal((await bad.got() as Array<{ ok: boolean }>)[0].ok, false);
@@ -148,7 +151,7 @@ test("the bridge registers, takes a question, and streams the answer to the conn
 		const one = lines(entry.socket, { cmd: "ask", args: { id: "a12345f", text: q, nvim: "otter" } });
 		await settle();
 		assert.deepEqual(sent, [{ text: q, opts: undefined }]);
-		assert.equal(status.at(-1), "🧭 otter asks");
+		assert.equal(status.at(-1), `🧭 ${entry.name} · otter asks`);
 		await emit("message_start", { message: user(q) });
 		await emit("message_end", { message: user(q) });
 		await emit("message_update", { message: assistant(text("Because")) });
@@ -160,7 +163,13 @@ test("the bridge registers, takes a question, and streams the answer to the conn
 			{ event: "partial", id: "a12345f", text: "Because" },
 			{ event: "answer", id: "a12345f", text: "Because of X." },
 		]);
-		assert.equal(status.at(-1), undefined);
+		assert.equal(status.at(-1), `🧭 ${entry.name}`);
+
+		// A new session in the same pi keeps the name.
+		await emit("session_shutdown", { reason: "new" });
+		await emit("session_start", { reason: "new" }, ctx);
+		await waitFor(registry);
+		assert.equal(JSON.parse(fs.readFileSync(registry, "utf8")).name, entry.name);
 
 		// While the agent works, the question is a follow-up; a shutdown loses it.
 		idle = false;
@@ -174,6 +183,7 @@ test("the bridge registers, takes a question, and streams the answer to the conn
 		]);
 		assert.equal(fs.existsSync(registry), false);
 		assert.equal(fs.existsSync(entry.socket), false);
+		assert.equal(fs.existsSync(path.join(runtime, "nvtour", "pi", "names", entry.name)), false); // a quit releases it
 	} finally {
 		await emit("session_shutdown", { reason: "quit" }); // a failed test leaves no server open
 		process.env.XDG_RUNTIME_DIR = old;
@@ -195,5 +205,25 @@ test("a print or RPC run is no bridge", async () => {
 	} finally {
 		process.env.XDG_RUNTIME_DIR = old;
 		fs.rmSync(runtime, { recursive: true, force: true });
+	}
+});
+
+test("each live bridge has its own name; the name of a dead pid is free", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nvtb-"));
+	try {
+		const first = () => 0; // the random start: always the first star
+		const mine = claimName(dir, process.pid, first);
+		assert.equal(mine, NAMES[0]);
+		assert.equal(claimName(dir, process.pid, first), mine, "the pid keeps its name");
+		const other = claimName(dir, process.ppid, first);
+		assert.equal(other, NAMES[1], "a live pid holds its name");
+		releaseName(dir, other, process.pid); // not ours: kept
+		assert.equal(fs.existsSync(path.join(dir, "names", other)), true);
+		// A dead pid: its name is taken over.
+		fs.writeFileSync(path.join(dir, "names", NAMES[1]), "999999999\n");
+		assert.equal(claimName(dir, process.ppid, first), NAMES[1]);
+		assert.equal(fs.readFileSync(path.join(dir, "names", NAMES[1]), "utf8"), `${process.ppid}\n`);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });

@@ -61,7 +61,7 @@ local function new_state()
     animate = nil, -- true or false from the animate key; nil: vim.g.nvtour_animate
     -- The questions to pi and their answers (see "Questions to pi"); they belong to the user, as the marks.
     -- line_map: [line of the answers buffer] = { q = the question, head = true on its heading }.
-    asks = { list = {}, buf = nil, pinned = nil, line_map = {} },
+    asks = { list = {}, buf = nil, pinned = nil, line_map = {}, driver = nil, pinned_seq = 0, driver_seq = 0, seq = 0 },
   }
 end
 
@@ -6793,8 +6793,8 @@ function ask.dir()
   return base .. "/pi"
 end
 
---- The live bridges: { pid, cwd, socket, session_id }, by pid. A file whose pid is gone, or whose
---- socket is gone, is skipped.
+--- The live bridges: { pid, name, cwd, socket, session_id }, by pid. A file whose pid is gone, or whose
+--- socket is gone, is skipped. `name` is the star of the bridge (`vega`), "" for an old bridge.
 function ask.bridges()
   local out = {}
   local dir = ask.dir()
@@ -6820,6 +6820,7 @@ function ask.bridges()
         if alive and st and st.type == "socket" then
           out[#out + 1] = {
             pid = entry.pid,
+            name = type(entry.name) == "string" and entry.name or "",
             cwd = type(entry.cwd) == "string" and entry.cwd or "",
             socket = entry.socket,
             session_id = type(entry.session_id) == "string" and entry.session_id or "",
@@ -6834,12 +6835,37 @@ function ask.bridges()
   return out
 end
 
---- The bridge for a question at `place`: the session of the answer that it quotes, the pinned one
---- (the user chose it), the only one, or the one whose cwd holds the file (else the cwd of nvim)
---- with the longest path. nil when that is not one.
+--- The name of a bridge (or of a question) for the user: `vega (nvtour)`; an old bridge without a
+--- name: `nvtour`.
+function ask.label(b)
+  local dir = vim.fn.fnamemodify(b.cwd ~= "" and b.cwd or "/", ":t")
+  return (b.name or "") ~= "" and ("%s (%s)"):format(b.name, dir) or dir
+end
+
+--- Remember that the pi session `pid` drives this nvim (it ran an nvtour command; the meta of the
+--- dispatch). It and the pin compete: the later one wins.
+function ask.drive(pid)
+  S.asks.seq = S.asks.seq + 1
+  S.asks.driver, S.asks.driver_seq = pid, S.asks.seq
+end
+
+--- Pin the pi session `pid`: the user chose it.
+function ask.pin(pid)
+  S.asks.seq = S.asks.seq + 1
+  S.asks.pinned, S.asks.pinned_seq = pid, S.asks.seq
+end
+
+--- The bridge for a question at `place`: the session of the answer that it quotes; the pinned one (the
+--- user chose it) or the driver (it ran the last nvtour command in this nvim), the later one first;
+--- the only one; or the one whose cwd holds the file (else the cwd of nvim) with the longest path.
+--- nil when that is not one.
 function ask.choose(list, place)
   local quoted = place and place.kind == "answer" and ask.find(place.of)
-  for _, pid in ipairs({ quoted and quoted.pid or false, S.asks.pinned or false }) do
+  local recent = { S.asks.pinned or false, S.asks.driver or false }
+  if S.asks.driver_seq > S.asks.pinned_seq then
+    recent = { recent[2], recent[1] }
+  end
+  for _, pid in ipairs({ quoted and quoted.pid or false, recent[1], recent[2] }) do
     for _, b in ipairs(list) do
       if b.pid == pid then
         return b
@@ -7050,7 +7076,14 @@ function ask.status()
       waiting = waiting + 1
     end
   end
-  return { count = #S.asks.list, waiting = waiting, shown = ask.shown(), bridges = #ask.bridges(), pinned = S.asks.pinned }
+  return {
+    count = #S.asks.list,
+    waiting = waiting,
+    shown = ask.shown(),
+    bridges = #ask.bridges(),
+    pinned = S.asks.pinned,
+    driver = S.asks.driver,
+  }
 end
 
 --- Send question `q` to `bridge`: one connection, kept open for the answer. The lines that come back
@@ -7242,7 +7275,7 @@ function ask.render()
         open = open + 1
       end
     end
-    local label = ("  pi %s"):format(vim.fn.fnamemodify(last.cwd ~= "" and last.cwd or "/", ":t"))
+    local label = "  pi " .. ask.label(last)
     if open > 0 then
       label = label .. (" · %d waiting"):format(open)
     end
@@ -7434,7 +7467,8 @@ H.answers = function(a)
 end
 
 --- Ask `a.question` about `a.place` (nil: the cursor line of the current window; false: no place),
---- with the current step of the tour. `a.bridge` is the pid of the pi session (else ask.choose);
+--- with the current step of the tour. `a.bridge` is the pid or the name of the pi session (else
+--- ask.choose);
 --- `a.pin` keeps it for the next questions.
 H.ask = function(a)
   local question = vim.trim(type(a.question) == "string" and a.question or "")
@@ -7454,25 +7488,25 @@ H.ask = function(a)
   local bridge
   if a.bridge then
     for _, b in ipairs(list) do
-      if b.pid == a.bridge then
+      if b.pid == a.bridge or (b.name ~= "" and b.name == a.bridge) then
         bridge = b
       end
     end
     if not bridge then
-      fail("ask: no live bridge with pid " .. tostring(a.bridge), 6)
+      fail("ask: no live pi session " .. tostring(a.bridge), 6)
     end
   else
     bridge = ask.choose(list, place)
     if not bridge then
       local names = {}
       for _, b in ipairs(list) do
-        names[#names + 1] = ("%d (%s)"):format(b.pid, b.cwd)
+        names[#names + 1] = ("%s %s"):format(b.name ~= "" and b.name or tostring(b.pid), b.cwd)
       end
       fail("ask: several pi sessions, choose one: " .. table.concat(names, ", "), 3)
     end
   end
   if a.pin then
-    S.asks.pinned = bridge.pid
+    ask.pin(bridge.pid)
   end
   local q = {
     id = ask.new_id(),
@@ -7483,12 +7517,13 @@ H.ask = function(a)
     state = "sending",
     answer = "",
     pid = bridge.pid,
+    name = bridge.name,
     cwd = bridge.cwd,
   }
   S.asks.list[#S.asks.list + 1] = q
   ask.send(q, bridge, ask.message(q, bridge.cwd))
   ask.show()
-  return { ok = true, id = q.id, bridge = bridge.pid, message = ("nvtour: asked pi %d (%s)"):format(bridge.pid, vim.fn.fnamemodify(bridge.cwd, ":t")) }
+  return { ok = true, id = q.id, bridge = bridge.pid, name = bridge.name, message = "nvtour: asked pi " .. ask.label(bridge) }
 end
 
 --- The ask key: take the place now (a visual selection ends), then ask for the question, and the
@@ -7510,7 +7545,7 @@ function M.ask_key(o)
     return
   end
   local function go(bridge, pin)
-    local prompt = ("Ask pi (%s)%s: "):format(vim.fn.fnamemodify(bridge.cwd, ":t"), place and (" about " .. ask.place_name(place)) or "")
+    local prompt = ("Ask pi %s%s: "):format(ask.label(bridge), place and (" about " .. ask.place_name(place)) or "")
     vim.ui.input({ prompt = prompt }, function(text)
       if text and vim.trim(text) ~= "" then
         local res = _G.nvtour.dispatch("ask", { question = text, place = place or false, bridge = bridge.pid, pin = pin })
@@ -7528,7 +7563,7 @@ function M.ask_key(o)
   vim.ui.select(bridges, {
     prompt = "Which pi session?",
     format_item = function(x)
-      return ("%s  (pid %d)"):format(x.cwd, x.pid)
+      return ("%-10s %s"):format(x.name ~= "" and x.name or ("pid " .. x.pid), x.cwd)
     end,
   }, function(choice)
     if choice then
@@ -7541,7 +7576,11 @@ end
 -- Dispatch
 ---------------------------------------------------------------------------
 
-dispatch = function(cmd, args)
+--- `meta.pi`: the pid of the pi session that runs the command (the CLI reads NVTOUR_PI).
+dispatch = function(cmd, args, meta)
+  if type(meta) == "table" and type(meta.pi) == "number" then
+    ask.drive(meta.pi)
+  end
   local h = H[(cmd:gsub("-", "_"))]
   if not h then
     return { ok = false, error = "unknown command: " .. tostring(cmd), code = 2, pid = vim.fn.getpid() }

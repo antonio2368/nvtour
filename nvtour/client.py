@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 from functools import cache
 from importlib import resources
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any, Callable, Mapping
 
 from .errors import EXIT_RPC, NvtourError
 from .rpc import Connection, RpcTimeout
@@ -34,6 +36,17 @@ def id_path() -> str:
 def lua_version() -> str:
     """Version of the packaged runtime: a hash of its source, so any edit reloads it in nvim."""
     return hashlib.sha1((lua_source() + id_source()).encode()).hexdigest()[:12]
+
+
+def driver_pid(env: Mapping[str, str]) -> int | None:
+    """The pid of the pi session that runs this command: ``NVTOUR_PI`` (the pi bridge sets it, and the agent's
+    bash tool passes it on), when that bridge is registered in ``<base>/pi/<pid>.json``. Else None."""
+    raw = env.get("NVTOUR_PI", "")
+    if not raw.isdigit():
+        return None
+    xdg = env.get("XDG_RUNTIME_DIR")
+    base = Path(xdg) / "nvtour" if xdg else Path.home() / ".cache" / "nvtour"
+    return int(raw) if (base / "pi" / f"{raw}.json").is_file() else None
 
 
 class Client:
@@ -103,9 +116,14 @@ class Client:
                           phase="runtime load")
 
     def call(self, cmd: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Dispatch one command and return the result table."""
+        """Dispatch one command and return the result table. The meta table names the pi session that runs
+        the command (``pi``: its pid), so that nvim asks that session first."""
         clean = {k: v for k, v in (args or {}).items() if v is not None}
-        res = self.exec_lua("return _G.nvtour.dispatch(...)", cmd, clean, phase="dispatch")
+        meta: dict[str, Any] = {}
+        pi = driver_pid(os.environ)
+        if pi is not None:
+            meta["pi"] = pi
+        res = self.exec_lua("return _G.nvtour.dispatch(...)", cmd, clean, meta, phase="dispatch")
         if not isinstance(res, dict):
             raise NvtourError(EXIT_RPC, f"unexpected reply from nvim: {res!r}")
         return res

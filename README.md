@@ -562,7 +562,7 @@ The agent reads the marks with `nvtour marks`. The output looks like `where`:
 ### Questions to pi
 
 You can ask a pi session a question from nvim, and read the answer in
-nvim. Put the cursor on a line (or select lines or text) and press `<leader>wq`. nvim asks `Ask pi (<project>)
+nvim. Put the cursor on a line (or select lines or text) and press `<leader>wq`. nvim asks `Ask pi vega (<project>)
 about a.cpp:88-90:`. The question goes to pi as a user message, with the place, its text and the current step of
 the tour. pi answers in its chat as usual, and nvim shows the answer in the **answers pane** on the right, while
 the agent writes it.
@@ -586,11 +586,17 @@ ln -s ~/projects/nvtour/pi/nvtour-bridge.ts ~/.pi/agent/extensions/nvtour-bridge
   path is found from the cwd of the pi session.
 - **Ask about an answer:** `<leader>wq` in the answers pane quotes the paragraph under the cursor (or the
   selection) as a part of that answer, and goes to the same pi session.
-- **Which pi session:** the bridge registers each interactive pi session (`$XDG_RUNTIME_DIR/nvtour/pi/`).
-  The question goes to the only one, else to the one whose cwd holds the file, else nvim asks you to choose
-  (and keeps the choice). A print or RPC run of pi (a subagent, `pi -p`) is never a target.
+- **Which pi session:** the bridge registers each interactive pi session (`$XDG_RUNTIME_DIR/nvtour/pi/`)
+  and gives it the name of a star. The footer of pi shows it all the time: `🧭 vega`. The question goes to:
+  1. the session of the answer that you quote;
+  2. the session that drives this nvim (it ran the last `nvtour` command here, a tour or a jump), or the
+     session that you chose in the menu, whichever came later;
+  3. the only session, else the one whose cwd holds the file.
+
+  Else nvim shows a menu with the names (`vega  ~/projects/nvtour`) and keeps your choice. A print or RPC run
+  of pi (a subagent, `pi -p`) is never a target.
 - **While pi works:** the question waits in pi's queue (a follow-up) and the pane says so. In pi, `/nvtour`
-  shows the bridge and the questions that wait, and the footer shows `🧭 otter asks` while nvim waits.
+  shows the bridge and the questions that wait, and the footer shows `🧭 vega · otter asks` while nvim waits.
 - **The answers are yours:** `clear` and `start` keep them, like the marks. `:NvtourAnswers clear` removes
   them. They live in the nvim process only. If the pi session ends (or the agent writes no text), the
   question shows `No answer`.

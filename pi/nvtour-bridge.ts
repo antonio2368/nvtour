@@ -10,7 +10,13 @@
  *   works). The bridge answers {"ok": true, "queued": bool} and keeps the connection open. Then it sends one JSON
  *   object per line: {"event": "started"} when the agent gets the question, {"event": "partial", "text"} while the
  *   agent writes (at most every 300 ms), and {"event": "answer", "text"} or {"event": "lost", "reason"}, after which
- *   it closes the connection. `ping` answers with the session ID and the cwd.
+ *   it closes the connection. `ping` answers with the session ID, the cwd and the name.
+ * - The name of the bridge: a star (`vega`), unique among the live bridges (an exclusive create of
+ *   <base>/pi/names/<star>, which holds the pid). The footer shows it all the time (`🧭 vega`), and the session
+ *   picker of nvim shows it, so the user knows which terminal is which session. A new session or a reload in the
+ *   same pi keeps the name; a quit releases it.
+ * - NVTOUR_PI=<pid> in process.env: the commands that the agent runs (`nvtour ...` in its bash tool) inherit it, and
+ *   the CLI sends it to nvim, which then asks this session first (the session that drives the nvim).
  * - The answer is the text of the assistant messages after the question (ask-capture.ts), found by the marker.
  * - The footer shows the nvim that waits for an answer. /nvtour shows the socket and the open questions.
  *
@@ -29,6 +35,15 @@ const STATUS_KEY = "nvtour";
 const MAX_REQUEST = 1 << 20;
 const ID = /^a[0-9a-f]{6}$/;
 
+/** The names of the bridges: stars, so that they do not look like the IDs of nvim and of the readers (animals, plants). */
+export const NAMES = `
+achernar acrux adhara aldebaran algol alioth altair ankaa antares arcturus atria avior bellatrix betelgeuse canopus
+capella caph castor deneb diphda dubhe electra elnath enif fomalhaut gacrux hadar hamal izar kochab maia markab menkar
+merak mimosa mira mizar naos nunki polaris pollux procyon regulus rigel sabik sadr saiph scheat shaula sirius spica
+suhail tarazed thuban vega wezen zosma`
+	.split(/\s+/)
+	.filter(Boolean);
+
 /** <base>/pi, where <base> is the directory of the nvtour CLI (discover.runtime_base). */
 export function bridgeDir(env: NodeJS.ProcessEnv = process.env): string {
 	const xdg = env.XDG_RUNTIME_DIR;
@@ -44,6 +59,101 @@ function writeAtomic(file: string, text: string): void {
 	fs.renameSync(tmp, file);
 }
 
+function alive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (e) {
+		return (e as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+function ownerOf(file: string): number {
+	try {
+		return Number.parseInt(fs.readFileSync(file, "utf8"), 10);
+	} catch {
+		return Number.NaN;
+	}
+}
+
+/**
+ * The name of the bridge of `pid`: the star that it holds already in <dir>/names (a reload, a new session), else a
+ * free one. A star is free when its file is missing, or its pid is not alive (a pid that is reused by another program
+ * only keeps one star busy). "" when no star can be claimed.
+ */
+export function claimName(dir: string, pid: number = process.pid, random: () => number = Math.random): string {
+	const names = path.join(dir, "names");
+	try {
+		fs.mkdirSync(names, { recursive: true, mode: 0o700 });
+		for (const word of fs.readdirSync(names)) {
+			if (ownerOf(path.join(names, word)) === pid) {
+				return word;
+			}
+		}
+	} catch {
+		return "";
+	}
+	const create = (file: string): boolean => {
+		try {
+			fs.writeFileSync(file, `${pid}\n`, { flag: "wx", mode: 0o600 });
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	const claim = (word: string): boolean => {
+		const file = path.join(names, word);
+		if (create(file)) {
+			return true;
+		}
+		const owner = ownerOf(file);
+		if (owner === pid) {
+			return true;
+		}
+		if (Number.isNaN(owner)) {
+			// No pid yet: another bridge may write it at this moment. Take it over only when it is old.
+			try {
+				if (Date.now() - fs.statSync(file).mtimeMs < 5000) {
+					return false;
+				}
+			} catch {
+				// gone: try to create it
+			}
+		} else if (alive(owner)) {
+			return false;
+		}
+		try {
+			fs.unlinkSync(file);
+		} catch {
+			// gone already
+		}
+		return create(file);
+	};
+	const start = Math.floor(random() * NAMES.length);
+	for (let round = 1; round <= 20; round++) {
+		const suffix = round === 1 ? "" : String(round);
+		for (let i = 0; i < NAMES.length; i++) {
+			const word = NAMES[(start + i) % NAMES.length] + suffix;
+			if (claim(word)) {
+				return word;
+			}
+		}
+	}
+	return "";
+}
+
+/** Release the name `word` of `pid` (at a quit). */
+export function releaseName(dir: string, word: string, pid: number = process.pid): void {
+	const file = path.join(dir, "names", word);
+	if (word && ownerOf(file) === pid) {
+		try {
+			fs.unlinkSync(file);
+		} catch {
+			// gone already
+		}
+	}
+}
+
 interface Open {
 	conn: net.Socket;
 	nvim: string;
@@ -55,6 +165,7 @@ export default function nvtourBridge(pi: ExtensionAPI) {
 	let socketPath = "";
 	let registryPath = "";
 	let active = false;
+	let name = ""; // the star of this bridge
 	// biome-ignore lint/suspicious/noExplicitAny: the context type of session_start
 	let current: any;
 	const open = new Map<string, Open>(); // the questions whose nvim waits on its connection
@@ -63,8 +174,9 @@ export default function nvtourBridge(pi: ExtensionAPI) {
 		if (!active) {
 			return;
 		}
-		const names = [...new Set([...open.values()].map((o) => o.nvim || "nvim"))];
-		current?.ui?.setStatus?.(STATUS_KEY, names.length ? `🧭 ${names.join(", ")} asks` : undefined);
+		const nvims = [...new Set([...open.values()].map((o) => o.nvim || "nvim"))];
+		const parts = [name, nvims.length ? `${nvims.join(", ")} asks` : ""].filter(Boolean);
+		current?.ui?.setStatus?.(STATUS_KEY, parts.length ? `🧭 ${parts.join(" · ")}` : undefined);
 	}
 
 	function send(id: string, event: Record<string, unknown>, last = false): void {
@@ -171,7 +283,7 @@ export default function nvtourBridge(pi: ExtensionAPI) {
 			try {
 				const request = JSON.parse(buffer.slice(0, newline));
 				if (request.cmd === "ping") {
-					answer = { ok: true, session_id: current?.sessionManager?.getSessionId?.(), cwd: current?.cwd };
+					answer = { ok: true, session_id: current?.sessionManager?.getSessionId?.(), cwd: current?.cwd, name };
 				} else if (request.cmd === "ask") {
 					answer = ask(conn, request.args);
 				} else {
@@ -194,6 +306,9 @@ export default function nvtourBridge(pi: ExtensionAPI) {
 		}
 		current = ctx;
 		const dir = bridgeDir();
+		name = claimName(dir);
+		process.env.NVTOUR_PI = String(process.pid); // the agent's `nvtour` commands tell nvim who drives it
+		setStatus();
 		socketPath = path.join(dir, `${process.pid}.sock`);
 		registryPath = path.join(dir, `${process.pid}.json`);
 		try {
@@ -215,7 +330,7 @@ export default function nvtourBridge(pi: ExtensionAPI) {
 			fs.chmodSync(sock, 0o600);
 			writeAtomic(
 				registry,
-				`${JSON.stringify({ pid: process.pid, session_id: sessionId, cwd: ctx.cwd, socket: sock, started: new Date().toISOString() }, null, 2)}\n`,
+				`${JSON.stringify({ pid: process.pid, name, session_id: sessionId, cwd: ctx.cwd, socket: sock, started: new Date().toISOString() }, null, 2)}\n`,
 			);
 		});
 	});
@@ -234,12 +349,18 @@ export default function nvtourBridge(pi: ExtensionAPI) {
 		capture.agentEnd();
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (event) => {
 		capture.shutdown();
 		if (!active) {
 			return;
 		}
 		stop("the pi session ended");
+		// A new session, a resume, a fork or a reload keeps the name: the next session_start finds it by the pid.
+		if ((event as { reason?: string } | undefined)?.reason === "quit") {
+			releaseName(bridgeDir(), name);
+			delete process.env.NVTOUR_PI;
+		}
+		name = "";
 		current?.ui?.setStatus?.(STATUS_KEY, undefined);
 		current = undefined;
 		active = false;
@@ -252,7 +373,7 @@ export default function nvtourBridge(pi: ExtensionAPI) {
 				ctx.ui.notify("nvtour: no bridge (not the terminal UI)", "warning");
 				return;
 			}
-			const lines = [`nvtour bridge: ${socketPath}`];
+			const lines = [`nvtour bridge ${name || "(no name)"}: ${socketPath}`];
 			for (const [id, o] of open) {
 				lines.push(`  ${id} from ${o.nvim || "nvim"}: ${o.started ? "the agent works on it" : "in the queue"}`);
 			}
