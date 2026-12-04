@@ -35,6 +35,7 @@ import { AskCapture, type Sink } from "./ask-capture.ts";
 
 const STATUS_KEY = "nvtour";
 const MAX_REQUEST = 1 << 20;
+const END_GRACE_MS = 30; // see ask(): the end of the stream of a client that gave up
 const ID = /^a[0-9a-f]{6}$/;
 
 /** The names of the bridges: stars, so that they do not look like the IDs of nvim and of the readers (animals, plants). */
@@ -259,17 +260,28 @@ export default function nvtourBridge(pi: ExtensionAPI) {
 				setStatus();
 			}
 		});
-		conn.write(`${JSON.stringify({ ok: true, id, queued: !idle })}\n`);
 		setStatus();
-		try {
-			if (idle) {
-				pi.sendUserMessage(text);
-			} else {
-				pi.sendUserMessage(text, { deliverAs: "followUp" });
+		// The client gives up when no line comes within 3 s (pi was busy or stopped), and then shows the question as
+		// lost, so pi must not get it. Its end of the stream is then in the socket buffer behind the request, and node
+		// reads it in one of the next loop turns: wait a short time (END_GRACE_MS), and send the user message only
+		// when the client still waits.
+		conn.write(`${JSON.stringify({ ok: true, id, queued: !idle })}\n`);
+		setTimeout(() => {
+			if (conn.readableEnded || conn.destroyed || open.get(id)?.conn !== conn) {
+				open.delete(id);
+				setStatus();
+				return;
 			}
-		} catch (e) {
-			send(id, { event: "lost", reason: `pi did not take the question: ${String(e)}` }, true);
-		}
+			try {
+				if (idle) {
+					pi.sendUserMessage(text);
+				} else {
+					pi.sendUserMessage(text, { deliverAs: "followUp" });
+				}
+			} catch (e) {
+				send(id, { event: "lost", reason: `pi did not take the question: ${String(e)}` }, true);
+			}
+		}, END_GRACE_MS);
 		return undefined; // the connection stays open for the answer
 	}
 

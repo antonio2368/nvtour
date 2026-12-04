@@ -1625,6 +1625,9 @@ same.
   nvim}`: `id` is `a` and 6 hex digits, `text` starts with `[nvtour ask <id>]` and has a question, the ID is
   not open; else `{ok: false, code: 2, error}`. The answer is `{ok: true, id, queued}` and the connection
   stays open. `pi.sendUserMessage(text)`, with `deliverAs: "followUp"` while the agent works (`queued`).
+  The user message is sent `END_GRACE_MS` (30 ms) after the `ok` line, and only when the client has not ended
+  its stream: a client that gave up (no line within its 3 s, because pi was busy) shows the question as lost,
+  so pi must not get it.
 - Events on that connection, one JSON line each: `{event: "started", id}` when the user message with the
   marker ends (the agent has it), `{event: "partial", id, text}` (the answer so far, at most every 300 ms),
   then `{event: "answer", id, text}` or `{event: "lost", id, reason}`, and the bridge closes the connection.

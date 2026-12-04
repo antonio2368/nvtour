@@ -165,6 +165,15 @@ test("the bridge registers, takes a question, and streams the answer to the conn
 		]);
 		assert.equal(status.at(-1), `🧭 ${entry.name}`);
 
+		// A client that gave up (its end of the stream came with the request): pi does not get the question.
+		const before = sent.length;
+		const gone = net.createConnection(entry.socket);
+		gone.on("error", () => {});
+		gone.end(`${JSON.stringify({ cmd: "ask", args: { id: "adddddd", text: "[nvtour ask adddddd] late" } })}\n`);
+		await settle();
+		assert.equal(sent.length, before);
+		assert.equal(status.at(-1), `🧭 ${entry.name}`);
+
 		// tuicr is a second client: its own marker, the same events.
 		const wrong = lines(entry.socket, {
 			cmd: "ask",
