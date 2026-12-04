@@ -11,6 +11,8 @@
  *   object per line: {"event": "started"} when the agent gets the question, {"event": "partial", "text"} while the
  *   agent writes (at most every 300 ms), and {"event": "answer", "text"} or {"event": "lost", "reason"}, after which
  *   it closes the connection. `ping` answers with the session ID, the cwd and the name.
+ * - tuicr (the review TUI, ~/projects/tuicr, docs/AGENT_ASK.md) is a second client: its ask sends
+ *   {"client": "tuicr", "from": "<tuicr ID>"} in the args, and its marker is `[tuicr ask aXXXXXX]`. Same events.
  * - The name of the bridge: a star (`vega`), unique among the live bridges (an exclusive create of
  *   <base>/pi/names/<star>, which holds the pid). The footer shows it all the time (`🧭 vega`), and the session
  *   picker of nvim shows it, so the user knows which terminal is which session. A new session or a reload in the
@@ -156,9 +158,12 @@ export function releaseName(dir: string, word: string, pid: number = process.pid
 
 interface Open {
 	conn: net.Socket;
-	nvim: string;
+	from: string; // the label of the client that waits: the nvim ID, or `tuicr <ID>`
 	started: boolean;
 }
+
+/** The clients of the bridge and the first word of their marker. */
+const CLIENTS: Record<string, string> = { nvim: "nvtour", tuicr: "tuicr" };
 
 export default function nvtourBridge(pi: ExtensionAPI) {
 	let server: net.Server | undefined;
@@ -168,21 +173,21 @@ export default function nvtourBridge(pi: ExtensionAPI) {
 	let name = ""; // the star of this bridge
 	// biome-ignore lint/suspicious/noExplicitAny: the context type of session_start
 	let current: any;
-	const open = new Map<string, Open>(); // the questions whose nvim waits on its connection
+	const open = new Map<string, Open>(); // the questions whose client (nvim, tuicr) waits on its connection
 
 	function setStatus(): void {
 		if (!active) {
 			return;
 		}
-		const nvims = [...new Set([...open.values()].map((o) => o.nvim || "nvim"))];
-		const parts = [name, nvims.length ? `${nvims.join(", ")} asks` : ""].filter(Boolean);
+		const froms = [...new Set([...open.values()].map((o) => o.from))];
+		const parts = [name, froms.length ? `${froms.join(", ")} asks` : ""].filter(Boolean);
 		current?.ui?.setStatus?.(STATUS_KEY, parts.length ? `🧭 ${parts.join(" · ")}` : undefined);
 	}
 
 	function send(id: string, event: Record<string, unknown>, last = false): void {
 		const o = open.get(id);
 		if (!o) {
-			return; // no nvim waits (it closed the connection, or the question came from `pi -p`)
+			return; // no client waits (it closed the connection, or the question came from `pi -p`)
 		}
 		const line = `${JSON.stringify({ ...event, id })}\n`;
 		if (last) {
@@ -232,14 +237,22 @@ export default function nvtourBridge(pi: ExtensionAPI) {
 		if (!ID.test(id)) {
 			return { ok: false, code: 2, error: `bad question ID ${JSON.stringify(id)}` };
 		}
-		if (!text.startsWith(`[nvtour ask ${id}]`) || !text.slice(`[nvtour ask ${id}]`.length).trim()) {
+		const client = typeof args?.client === "string" ? args.client : "nvim";
+		const prefix = CLIENTS[client];
+		if (!prefix) {
+			return { ok: false, code: 2, error: `unknown client ${JSON.stringify(client)}` };
+		}
+		const marker = `[${prefix} ask ${id}]`;
+		if (!text.startsWith(marker) || !text.slice(marker.length).trim()) {
 			return { ok: false, code: 2, error: "the text must start with the marker of its ID and have a question" };
 		}
 		if (open.has(id)) {
 			return { ok: false, code: 2, error: `question ${id} is open already` };
 		}
 		const idle = current?.isIdle?.() ?? true;
-		open.set(id, { conn, nvim: typeof args?.nvim === "string" ? args.nvim : "", started: false });
+		const who = typeof args?.from === "string" ? args.from : typeof args?.nvim === "string" ? args.nvim : "";
+		const from = client === "nvim" ? who || "nvim" : `${client}${who ? ` ${who}` : ""}`;
+		open.set(id, { conn, from, started: false });
 		conn.on("close", () => {
 			if (open.get(id)?.conn === conn) {
 				open.delete(id);
@@ -367,7 +380,7 @@ export default function nvtourBridge(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("nvtour", {
-		description: "The nvtour bridge of this session: its socket and the questions from nvim that wait",
+		description: "The nvtour bridge of this session: its socket and the questions from nvim and tuicr that wait",
 		handler: async (_args, ctx) => {
 			if (!active) {
 				ctx.ui.notify("nvtour: no bridge (not the terminal UI)", "warning");
@@ -375,7 +388,7 @@ export default function nvtourBridge(pi: ExtensionAPI) {
 			}
 			const lines = [`nvtour bridge ${name || "(no name)"}: ${socketPath}`];
 			for (const [id, o] of open) {
-				lines.push(`  ${id} from ${o.nvim || "nvim"}: ${o.started ? "the agent works on it" : "in the queue"}`);
+				lines.push(`  ${id} from ${o.from}: ${o.started ? "the agent works on it" : "in the queue"}`);
 			}
 			if (open.size === 0) {
 				lines.push("  no question waits");

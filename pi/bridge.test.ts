@@ -165,6 +165,29 @@ test("the bridge registers, takes a question, and streams the answer to the conn
 		]);
 		assert.equal(status.at(-1), `🧭 ${entry.name}`);
 
+		// tuicr is a second client: its own marker, the same events.
+		const wrong = lines(entry.socket, {
+			cmd: "ask",
+			args: { id: "acccccc", text: "[nvtour ask acccccc] x", client: "tuicr", from: "heron" },
+		});
+		assert.equal((await wrong.got() as Array<{ ok: boolean }>)[0].ok, false);
+		const unknown = lines(entry.socket, { cmd: "ask", args: { id: "acccccc", text: "[x ask acccccc] x", client: "x" } });
+		assert.equal((await unknown.got() as Array<{ ok: boolean }>)[0].ok, false);
+		const tq = "[tuicr ask acccccc] what is this hunk?";
+		const tu = lines(entry.socket, { cmd: "ask", args: { id: "acccccc", text: tq, client: "tuicr", from: "heron" } });
+		await settle();
+		assert.deepEqual(sent.at(-1), { text: tq, opts: undefined });
+		assert.equal(status.at(-1), `🧭 ${entry.name} · tuicr heron asks`);
+		await emit("message_start", { message: user(tq) });
+		await emit("message_end", { message: user(tq) });
+		await emit("message_end", { message: assistant(text("A rename.")) });
+		await emit("agent_end", {});
+		assert.deepEqual(await tu.got(), [
+			{ ok: true, id: "acccccc", queued: false },
+			{ event: "started", id: "acccccc" },
+			{ event: "answer", id: "acccccc", text: "A rename." },
+		]);
+
 		// A new session in the same pi keeps the name.
 		await emit("session_shutdown", { reason: "new" });
 		await emit("session_start", { reason: "new" }, ctx);

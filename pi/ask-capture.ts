@@ -1,7 +1,8 @@
 /**
  * The capture of the answer to a question from nvim (DESIGN.md section 16, "Questions to pi").
  *
- * The ask key of nvim sends a user message that starts with `[nvtour ask aXXXXXX]`. This class finds that message
+ * The ask key of nvim sends a user message that starts with `[nvtour ask aXXXXXX]`; the ask key of tuicr (the review
+ * TUI, ~/projects/tuicr, docs/AGENT_ASK.md) sends `[tuicr ask aXXXXXX]`. This class finds that message
  * by its marker (not by how it was sent: a follow-up that waited in the queue too), collects the text of the
  * assistant messages that follow it, and gives the answer to a sink. It has no pi imports at runtime, so
  * `node --test pi/` can test it. The capture of the deck reader (~/projects/deck/pi/ask-capture.ts) has the same
@@ -9,7 +10,7 @@
  * lost at once (nvim waits on an open connection; nothing can answer it later).
  */
 
-export const MARKER = /^\[nvtour ask (a[0-9a-f]{6})\]/;
+export const MARKER = /^\[(?:nvtour|tuicr) ask (a[0-9a-f]{6})\]/;
 export const THROTTLE_MS = 300;
 
 export interface Sink {
