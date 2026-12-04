@@ -1629,6 +1629,11 @@ same.
   marker ends (the agent has it), `{event: "partial", id, text}` (the answer so far, at most every 300 ms),
   then `{event: "answer", id, text}` or `{event: "lost", id, reason}`, and the bridge closes the connection.
   A connection that nvim closes is forgotten; the capture goes on and its answer goes nowhere.
+- **Second client: tuicr** (the review TUI, `~/projects/tuicr`, `docs/AGENT_ASK.md`). Its `ask` args add
+  `client = "tuicr"` and `from = <tuicr ID>`; its marker is `[tuicr ask <id>]` (`CLIENTS` maps a client to the
+  first word of its marker; no `client` is `nvim`). An unknown client is `{ok: false, code: 2}`. The events are
+  the same. The footer names it `tuicr <ID>` (`🧭 vega · tuicr dunlin asks`). tuicr reads the same
+  `<base>/pi/*.json` files to find the bridges, so a pi session has one name in nvim and in tuicr.
 - The capture (`pi/ask-capture.ts`, no pi import at runtime): `message_end` of a user message whose text
   starts with the marker opens it (and ends an earlier one). The answer is the text parts of the assistant
   messages after it, joined by a blank line (no thinking, no tool calls). It ends at the next user
