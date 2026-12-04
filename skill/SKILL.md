@@ -16,7 +16,7 @@ When `attach` (or any command) exits 3, its message lists the live nvims with th
 
 ## Point and ask (no location given)
 
-Use this when the user asks about code ("this", "here", "this chunk") but gives no file, line or pasted code. Do not use it when "this" points to something earlier in the chat (a snippet, a command, an output).
+Use this when the user asks about code ("this", "here", "this chunk") but gives no file, line or pasted code. Do not use it when "this" points to something earlier in the chat (a snippet, a command, an output). nvim comes first: use tuicr (`tuicr where`, the `tuicr-ask` skill) only when the user names tuicr or a tuicr ID. A user message that starts with `[tuicr ask aXXXXXX]` is a question from tuicr: follow the `tuicr-ask` skill, not this one.
 
 1. Run `nvtour attach`, then `nvtour where` to read their cursor or selection. Do not ask the user for the location first.
    - Exit 3 or 4: relay the stderr message to the user verbatim and stop. Do not start nvim and do not guess a location.
