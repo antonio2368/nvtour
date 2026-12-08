@@ -249,3 +249,13 @@ def test_clear_closes_the_card(cli, nv, side):
     ok(cli("start", "Again"))
     ok(cli("step", "a.txt:3", "--label", "x"))
     assert card(nv)[1][1] == "x"  # the view stays side for the next tour
+
+
+def test_side_view_is_the_default(cli, nv, side):
+    nv.command("unlet g:nvtour_view")
+    tour(cli)
+    assert nv.exec_lua("return _G.nvtour.state.view") is None
+    assert card(nv)[0] is not None  # no g:nvtour_view: the step card shows
+    nv.command("let g:nvtour_view = 'inline'")
+    ok(cli("next"))
+    assert card(nv)[0] is None

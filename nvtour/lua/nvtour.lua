@@ -2549,9 +2549,9 @@ side.PARTS = { rules = true, bracket = true, spotlight = true }
 side.STYLES = { "rules", "bracket", "spotlight", "rules+spotlight" }
 side.MARGIN = 2 -- blank cells on the left of the card (and at the right end of its rules)
 
---- "inline" or "side": the view from the view key, else vim.g.nvtour_view.
+--- "inline" or "side": the view from the view key, else vim.g.nvtour_view (default "side").
 function side.view()
-  return S.view or (vim.g.nvtour_view == "side" and "side" or "inline")
+  return S.view or (vim.g.nvtour_view == "inline" and "inline" or "side")
 end
 
 function side.on()

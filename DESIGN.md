@@ -1023,7 +1023,7 @@ the file do not change.
 
 ### Side view
 
-`side.view()` is `S.view` (set by `view`), else `vim.g.nvtour_view == "side"`, else `"inline"`. All of the
+`side.view()` is `S.view` (set by `view`), else `"inline"` when `vim.g.nvtour_view == "inline"`, else `"side"` (the default). All of the
 above is the inline view. In the side view (`render_step` → `side.draw`):
 
 - **Every step:** the line numbers (`number_hl_group`) only. No note, link line, chapter line, eol marker

@@ -101,6 +101,8 @@ def nv(nvim_proc, pristine):
     nvim = pynvim.attach("socket", path=nvim_proc.socket)
     nvim.exec_lua("if _G.nvtour then _G.nvtour.dispatch('clear', {}) end")
     nvim.command("silent! %bwipeout!")
+    # Most tests check the inline view; the side view (the default) is tested in test_side.py.
+    nvim.command("let g:nvtour_view = 'inline'")
     yield nvim
     nvim.close()
 

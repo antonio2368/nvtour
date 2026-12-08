@@ -469,8 +469,8 @@ off in `init.lua`. When it is not set, it is on when Neovim has a UI, and off in
 ### Side view
 
 The notes, links and markers between the lines of code can feel cluttered. The side view moves all of it into
-a step card on the left. Press `<leader>wv` (or `:NvtourView`) to switch between the two views, or start in
-the side view with `vim.g.nvtour_view = "side"`.
+a step card on the left. Press `<leader>wv` (or `:NvtourView`) to switch between the two views. The side view is
+the default; start in the inline view with `vim.g.nvtour_view = "inline"`.
 
 The card shows the current step:
 
@@ -903,7 +903,7 @@ vim.g.nvtour_file_ms = 1500                   -- ms a new file or version is lit
 vim.g.nvtour_follow_cursor = true             -- the step under the cursor becomes the current step (default false)
 vim.g.nvtour_note_style = "band"              -- a background band instead of the frame (default "frame")
 vim.g.nvtour_note_width = 160                 -- wrap notes at most this many cells wide (default: the window width)
-vim.g.nvtour_view = "side"                    -- the step card on the left instead of notes in the code (default "inline")
+vim.g.nvtour_view = "inline"                  -- notes in the code instead of the step card on the left (default "side")
 vim.g.nvtour_range_style = "rules+spotlight"  -- how the side view marks the range (default "rules")
 vim.g.nvtour_sheet_cmd = "sheet"              -- the command for steps with --sheet (default "sheet")
 ```
