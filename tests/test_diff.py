@@ -270,6 +270,22 @@ def test_deletions_at_the_edges_are_not_in_the_step(lua):
     assert brief(lua("_dv_range", OLD, new, 5, 5)) == (5, 5, [], [], stats())
 
 
+def test_a_deletion_in_a_run_of_hunks_is_in_the_step(lua):
+    # b-d -> D: linematch gives a deletion of b, c after new line 1 and the pair d-D ({ 2, 2, 1, 0 },
+    # { 4, 1, 2, 1 }), one run. A range that starts at D shows b and c too.
+    new = L("aDefg")
+    assert brief(lua("_dv_range", OLD, new, 2, 3)) == (
+        2, 5, [("delete", [2, 1], [2, 3], []), ("change", [2, 2], [4, 4], [[4, 2]])], [], stats(deleted=2, changed=1))
+    assert lua("_dv_range", OLD, new, 2, 3)["blocks"] == [{"a": 3, "b": 1, "pairs": 1}]
+    # b-d -> bb: the pair b-bb, then c, d deleted after new line 2 ({ 2, 1, 2, 1 }, { 3, 2, 2, 0 }).
+    # A range that ends at bb shows c and d too.
+    new = ["line a", "line bb", *L("efg")]
+    assert brief(lua("_dv_range", OLD, new, 1, 2)) == (
+        1, 4, [("change", [2, 2], [2, 2], [[2, 2]]), ("delete", [3, 2], [3, 4], [])], [], stats(deleted=2, changed=1))
+    # a range that does not touch the run has no hunk of it
+    assert brief(lua("_dv_range", OLD, new, 3, 4)) == (5, 6, [], [], stats())
+
+
 def test_a_cut_hunk_shows_all_its_old_lines(lua):
     new = L("aXYZefg")  # b-d -> X-Z, paired one to one
     o1, o2, items, cut, st = brief(lua("_dv_range", OLD, new, 3, 6))
@@ -520,13 +536,14 @@ def test_the_deleted_block_and_the_change_at_the_end(dcli, nv, repo):
 def test_a_cut_hunk_and_no_change_are_warnings(dcli, nv):
     ok(dcli("start", "Warnings"))
     r = dcli("step", "m.lua:8-11", "--diff", "base")
-    assert warnings(r) == ["warning: step 1: the range cuts the change at lines 5-8; use m.lua:5-11"]
+    # the pair of line 4 and the addition 5-8 are one run (one change): the range cuts both
+    assert warnings(r) == ["warning: step 1: the range cuts the change at lines 4 and 5-8; use m.lua:4-11"]
     r = dcli("step", "a.c:1-2", "--diff", "base")
     assert r.returncode == 0 and warnings(r) == ["warning: step 2: no change against base in 1-2"]
     r = dcli("edit", "2", "a.c:4")
     assert warnings(r) == ["warning: step 2: no change against base in 4"]  # the new location keeps the diff
     r = dcli("--json", "step", "m.lua:6-10", "--diff", "base")
-    assert json.loads(r.stdout)["warnings"] == ["step 3: the range cuts the change at lines 5-8; use m.lua:5-10"]
+    assert json.loads(r.stdout)["warnings"] == ["step 3: the range cuts the change at lines 4 and 5-8; use m.lua:4-10"]
 
 
 def test_a_new_file(dcli, nv, repo):
@@ -678,9 +695,9 @@ diff = "base"
     r = dcli("apply", "--check", "-", stdin=tour)
     lines = ok(r).splitlines()
     assert lines[2] == "ok step 2/4: a.c:5-11 [info]  Δ base +0 −0 ~2  old 5-11"
-    assert lines[4] == "ok step 3/4: m.lua:8-11 [info]  Δ base +1 −0 ~0  old 5-7"
+    assert lines[4] == "ok step 3/4: m.lua:8-11 [info]  Δ base +1 −1 ~0  old 4-7"  # the run of 4-8 is cut
     assert lines[6] == "ok step 4/4: new.c:1-2 [info]  Δ base +2 −0 ~0 (new file)  old none"
-    assert warnings(r) == ["warning: step 3: the range cuts the change at lines 5-8; use m.lua:5-11",
+    assert warnings(r) == ["warning: step 3: the range cuts the change at lines 4 and 5-8; use m.lua:4-11",
                            "warning: step 4: the range cuts the change at lines 1-4; use new.c:1-4"]
     assert status(dcli)["total"] == 0  # --check changes nothing
     r = dcli("apply", "-", stdin=tour)

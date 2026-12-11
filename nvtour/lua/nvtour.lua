@@ -810,7 +810,9 @@ end
 --- The diff of new lines l1-l2: { l1, l2, o1, o2, items, cut, blocks, stats, rows, new_rows }.
 --- A hunk is in the range when it has a new line in l1-l2, or when it is a pure deletion after new
 --- line sb with l1 <= sb < l2 (between two lines of the range). A deletion directly above l1 or
---- below l2 is not in it. o1-o2 are the old lines that go with the range: from the old line of l1
+--- below l2 is not in it, unless it is in a run of hunks that is: the hunks with no unchanged line
+--- between them are one change (linematch splits a change into pairs, deletions and additions), and
+--- the run is in the range with all its hunks when one of them is. o1-o2 are the old lines that go with the range: from the old line of l1
 --- to the old line of l2, with all old lines of each hunk in it (o2 = o1 - 1: no old lines).
 --- - items: { kind = add|delete|change, new = { b1, b2 }, old = { a1, a2 }, pairs }, in file
 ---   order; an empty side has b2 = b1 - 1 (or a2 = a1 - 1). A hunk with ca == cb puts its lines side
@@ -831,9 +833,25 @@ function dv.range(hunks, l1, l2, old, new, wide)
   local r = { l1 = l1, l2 = l2, items = {}, cut = {}, blocks = {}, stats = stats, rows = l2 - l1 + 1, new_rows = 0 }
   local o1, o2, last_old = dv.map(hunks, l1), nil, nil -- last_old: the last old line of the hunks in it
   local offset = 0 -- old = new + offset for the unchanged lines before the hunk
-  for _, h in ipairs(hunks) do
+  -- The hunks of a run with no unchanged line between them are one change: linematch splits a change
+  -- into pairs, deletions and additions. The run is in the range when one of its hunks is, with all
+  -- its hunks, so a deletion that linematch split off at the edge of the range is shown too.
+  local run_of, run_in, run = {}, {}, 0
+  for k, h in ipairs(hunks) do
+    local prev = hunks[k - 1]
+    if not (prev and prev.a + prev[2] == h.a and prev.b + prev[4] == h.b) then
+      run = run + 1
+    end
+    run_of[k] = run
+    local cb = h[4]
+    if wide or (cb > 0 and h.b + cb - 1 >= l1 and h.b <= l2) or (cb == 0 and l1 <= h[3] and h[3] < l2) then
+      run_in[run] = true
+    end
+  end
+  for k, h in ipairs(hunks) do
     local ca, cb = h[2], h[4]
     local b2 = h.b + cb - 1
+    local in_range = run_in[run_of[k]]
     if o2 == nil then
       if l2 < h.b then
         o2 = l2 + offset
@@ -843,10 +861,10 @@ function dv.range(hunks, l1, l2, old, new, wide)
         offset = h.a + ca - h.b - cb
       end
     end
-    if h.b > l2 and not wide then
+    if h.b > l2 and not in_range then
       break
     end
-    if wide or (cb > 0 and b2 >= l1) or (cb == 0 and l1 <= h[3] and h[3] < l2) then
+    if in_range then
       local kind = ca == 0 and "add" or cb == 0 and "delete" or "change"
       local item = { kind = kind, new = { h.b, b2 }, old = { h.a, h.a + ca - 1 }, pairs = {} }
       local shown = math.max(0, math.min(b2, l2) - math.max(h.b, l1) + 1) -- its new lines in the range

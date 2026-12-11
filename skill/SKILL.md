@@ -163,7 +163,7 @@ Use this when the user asks about code ("this", "here", "this chunk") but gives 
   - a deleted file (there is no new side);
   - a long old block (more than about 20 lines) whose behaviour needs a note of its own.
 - Pure additions (a new function, a new file) need no `diff`: use a plain step.
-- **The range holds the change.** A hunk is in the step when it has a new line in the range. A deletion is in the step only when it is between two lines of the range: a deletion directly above the first line or directly below the last line is not. To show a deleted block, take the line above it and the line below it.
+- **The range holds the change.** A hunk is in the step when it has a new line in the range. A deletion is in the step only when it is between two lines of the range: a deletion directly above the first line or directly below the last line is not, unless it is part of a change that is in the range (no unchanged line between them). To show a deleted block on its own, take the line above it and the line below it.
 - **Note:** say what changed and why. The old lines are on the screen, so do not quote them. Link the old and the new code with parts: `old:` is a part in the old lines of the step (a text range or line numbers of the OLD file), and the letters count across both sides:
 
   ```

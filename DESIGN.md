@@ -811,6 +811,13 @@ mapping function. The functions are in one table `dv` (the main chunk has at mos
 - **Edge rule.** A deletion directly above `l1` (`sb = l1 - 1`) or directly below `l2` (`sb = l2`) is not in the
   step. To show a deleted block, the range goes from the line above it to the line below it. With `wide` (a
   suggestion) every hunk is in the step and there is no edge rule: the range of its diff is the proposed lines.
+- **Runs.** Hunks with no unchanged line between them (`h.a` and `h.b` of a hunk follow the old and the new
+  lines of the hunk before it) are one run: one change of the diff that linematch split into pairs,
+  deletions and additions (git shows `int res; do; res = f(` -> `size_t s; res = f(s` as one hunk, linematch
+  as a deletion of two lines and a pair). A run is in the step with all its hunks when one of them is, so the
+  edge rule applies only to a deletion with an unchanged line between it and the range. A step that starts at
+  the first new line of such a change shows all its old lines; a hunk of the run with new lines outside the
+  range is cut (the warning below).
 - The old range `o1..o2` is the old line of `l1` to the old line of `l2`, made longer to hold every old
   line of each hunk in the step (`o2 = o1 - 1`: no old lines).
 - A hunk with new lines in and out of the range is **cut**. The step shows all its old lines, and
