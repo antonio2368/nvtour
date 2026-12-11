@@ -34,7 +34,7 @@ int check(int expired)
 {
     if (expired)
         return -1;
-    count++;
+    count += 1;
     return 0;
 }
 
@@ -58,7 +58,7 @@ int check(int expired)
 {
     if (expired && total > 3)
         return -1;
-    total++;
+    total += 1;
     return 0;
 }
 
@@ -144,7 +144,12 @@ def warnings(r):
 # The engine
 # ---------------------------------------------------------------------------
 
-OLD = ["a", "b", "c", "d", "e", "f", "g"]
+def L(names):
+    """Lines "line a", "line b", ...: a changed letter keeps the line similar (it pairs)."""
+    return [f"line {c}" for c in names]
+
+
+OLD = L("abcdefg")
 
 
 @pytest.fixture()
@@ -159,7 +164,7 @@ def lua(cli, nv):
 
 def brief(r):
     """o1, o2, the items as (kind, new, old, pairs), the cut hunks and the stats of a dv.range."""
-    items = [(i["kind"], i["new"], i["old"], i["pairs"]) for i in r["items"]]
+    items = [(i["kind"], i["new"], i["old"], [[p["a"], p["b"]] for p in i["pairs"]]) for i in r["items"]]
     return r["o1"], r["o2"], items, r["cut"], r["stats"]
 
 
@@ -168,24 +173,26 @@ def stats(added=0, deleted=0, changed=0):
 
 
 def test_a_change_and_a_deletion_inside_the_range(lua):
-    new = ["a", "b", "X", "d", "e", "f", "g"]
+    new = L("abXdefg")
     assert brief(lua("_dv_range", OLD, new, 2, 4)) == (
         2, 4, [("change", [3, 3], [3, 3], [[3, 3]])], [], stats(changed=1))
+    # the pair keeps its word spans
+    assert lua("_dv_range", OLD, new, 2, 4)["items"][0]["pairs"] == [{"a": 3, "b": 3, "words": {"a": [[5, 6]], "b": [[5, 6]]}}]
     # c deleted between b (2) and d (3): vim.diff gives { 3, 1, 2, 0 }, sb = 2 is the line before it
-    new = ["a", "b", "d", "e", "f", "g"]
+    new = L("abdefg")
     assert brief(lua("_dv_range", OLD, new, 2, 3)) == (
         2, 4, [("delete", [3, 2], [3, 3], [])], [], stats(deleted=1))
     # several hunks: b deleted after new line 1 (in the range: 1 <= 1 < 6), c -> B, f -> F
-    new = ["a", "B", "d", "e", "F", "g"]
+    new = L("aBdeFg")
     r = lua("_dv_range", OLD, new, 1, 6)
     assert r["o1"] == 1 and r["o2"] == 7 and r["stats"] == stats(deleted=1, changed=2)
-    assert [(i["kind"], i["new"], i["old"], i["pairs"]) for i in r["items"]] == [
+    assert brief(r)[2] == [
         ("delete", [2, 1], [2, 2], []), ("change", [2, 2], [3, 3], [[3, 2]]), ("change", [5, 5], [6, 6], [[6, 5]])]
     assert r["blocks"] == [{"a": 2, "b": 1, "pairs": 1}, {"a": 1, "b": 1, "pairs": 1}]  # b and c: one block
 
 
 def test_deletions_at_the_edges_are_not_in_the_step(lua):
-    new = ["a", "b", "d", "e", "f", "g"]  # c deleted after new line 2
+    new = L("abdefg")  # c deleted after new line 2
     assert brief(lua("_dv_range", OLD, new, 3, 4)) == (4, 5, [], [], stats())  # directly above l1
     assert brief(lua("_dv_range", OLD, new, 1, 2)) == (1, 2, [], [], stats())  # directly below l2
     new = OLD[2:]  # a and b deleted at the top: sb = 0
@@ -196,7 +203,7 @@ def test_deletions_at_the_edges_are_not_in_the_step(lua):
 
 
 def test_a_cut_hunk_shows_all_its_old_lines(lua):
-    new = ["a", "X", "Y", "Z", "e", "f", "g"]  # b-d -> X-Z, paired one to one
+    new = L("aXYZefg")  # b-d -> X-Z, paired one to one
     o1, o2, items, cut, st = brief(lua("_dv_range", OLD, new, 3, 6))
     # the old line of the pair out of the range (2) is shown too: it counts as deleted
     assert (o1, o2, cut, st) == (2, 6, [[2, 4]], stats(deleted=1, changed=2))
@@ -207,7 +214,7 @@ def test_a_cut_hunk_shows_all_its_old_lines(lua):
 
 
 def test_only_additions_a_new_file_and_no_change(lua):
-    new = ["a", "b", "c", "N1", "N2", "d", "e", "f", "g"]
+    new = L("abc") + ["N1", "N2"] + L("defg")
     # { 3, 0, 4, 2 }: sa = 3 is the old line before the addition; the range has no old lines (o2 = o1 - 1)
     assert brief(lua("_dv_range", OLD, new, 4, 5)) == (4, 3, [("add", [4, 5], [4, 3], [])], [], stats(added=2))
     assert brief(lua("_dv_range", OLD, new, 3, 6))[:2] == (3, 4)
@@ -217,12 +224,38 @@ def test_only_additions_a_new_file_and_no_change(lua):
 
 
 def test_map_in_both_directions(lua):
-    new = ["x", "a", "b", "d", "e", "F", "g"]  # x added at the top, c deleted, f changed
+    new = L("xabdeFg")  # x added at the top, c deleted, f changed
     assert [lua("_dv_map", OLD, new, n) for n in range(1, 8)] == [1, 1, 2, 4, 5, 6, 7]
     assert [lua("_dv_map", OLD, new, n, True) for n in range(1, 8)] == [2, 3, 4, 4, 5, 6, 7]
     # a deletion at the top (sb = 0) and an addition at the end (sa = 7)
     assert lua("_dv_map", OLD, OLD[1:], 1) == 2 and lua("_dv_map", OLD, OLD[1:], 1, True) == 1
     assert lua("_dv_map", OLD, [*OLD, "h"], 8) == 8 and lua("_dv_map", OLD, [*OLD, "h"], 7, True) == 7
+
+
+def test_only_similar_lines_are_pairs(lua):
+    # linematch puts these lines side by side ({ 2, 5, 2, 5 } and { 6, 0, 7, 1 }), but no two are alike:
+    # a rewrite, not five changed lines
+    old = ["ctx", "int a = compute(x);", "if (a > 0) return a;", "log(a);", "free(p);", "return 0;", "ctx2"]
+    new = ["ctx", "for (auto & part : parts)", "    total += part.size();", "std::sort(v.begin(), v.end());",
+           'throw Exception("x");', "while (true) {}", "}", "ctx2"]
+    r = lua("_dv_range", old, new, 2, 7)
+    assert brief(r) == (2, 6, [("change", [2, 6], [2, 6], []), ("add", [7, 7], [7, 6], [])], [],
+                        stats(added=6, deleted=5))
+    assert r["blocks"] == [{"a": 5, "b": 6, "pairs": 0}]
+    assert lua("_dv_auto", {**r, "missing": False}) == "split"  # 5 and 6 lines, none paired
+    # a renamed variable on 5 lines: all 5 are pairs, each with its words
+    old = ["ctx", *(f"    int count{i} = compute(count, {i});" for i in range(5)), "ctx2"]
+    new = ["ctx", *(f"    int total{i} = compute(total, {i});" for i in range(5)), "ctx2"]
+    r = lua("_dv_range", old, new, 2, 6)
+    assert r["stats"] == stats(changed=5) and r["blocks"] == [{"a": 5, "b": 5, "pairs": 5}]
+    assert [(p["a"], p["b"], p["words"]["a"]) for p in r["items"][0]["pairs"]] == [
+        (n, n, [[8, 14], [25, 30]]) for n in range(2, 7)]
+    assert lua("_dv_auto", {**r, "missing": False}) == "inline"
+    # one similar pair among unlike ones: only it is a pair; the others are deleted and added
+    old = ["ctx", "int count = 0;", "alpha();", "ctx2"]
+    new = ["ctx", "int total = 0;", "completely(different, stuff);", "ctx2"]
+    r = lua("_dv_range", old, new, 2, 3)
+    assert brief(r)[2] == [("change", [2, 3], [2, 3], [[2, 2]])] and r["stats"] == stats(added=1, deleted=1, changed=1)
 
 
 def test_word_spans(lua):
@@ -270,8 +303,15 @@ def test_the_auto_view_of_real_hunks(lua):
     old = ctx[:5] + [f"old {i}" for i in range(10)] + ctx[5:]
     new = ctx[:5] + [f"new {i} {i * 7}" for i in range(10)] + ctx[5:]
     assert lua("_dv_auto", {**lua("_dv_range", old, new, 5, 16), "missing": False}) == "split"  # a rewrite
-    assert lua("_dv_auto", {**lua("_dv_range", old, new, 1, 40), "missing": False}) == "inline"  # much context
-    assert lua("_dv_auto", {**lua("_dv_range", OLD, ["a", "B", "c", "d", "e", "f", "g"], 1, 7), "missing": False}) == "inline"
+    # 10 unlike lines on both sides are a rewrite also in much context (no pairs)
+    assert lua("_dv_auto", {**lua("_dv_range", old, new, 1, 40), "missing": False}) == "split"
+    # 8 similar changed lines: split alone, inline in much context
+    old = ctx[:5] + [f"int v{i} = {i};" for i in range(8)] + ctx[5:]
+    new = ctx[:5] + [f"int v{i} = {i + 1};" for i in range(8)] + ctx[5:]
+    assert lua("_dv_range", old, new, 6, 13)["stats"] == stats(changed=8)
+    assert lua("_dv_auto", {**lua("_dv_range", old, new, 6, 13), "missing": False}) == "split"
+    assert lua("_dv_auto", {**lua("_dv_range", old, new, 1, 38), "missing": False}) == "inline"
+    assert lua("_dv_auto", {**lua("_dv_range", OLD, L("aBcdefg"), 1, 7), "missing": False}) == "inline"
 
 
 # ---------------------------------------------------------------------------
@@ -427,8 +467,15 @@ def test_a_new_file(dcli, nv, repo):
     assert out.splitlines()[0] == "step 1/1: new.c:1-4 [info]  Δ base +4 −0 ~0 (new file)"
     d = status(dcli)["steps"][0]["diff"]
     assert d == {"ref": "base", "sha": repo.base, "missing": True, "o1": 1, "o2": 0, "added": 4, "deleted": 0,
-                 "changed": 0, "view": "inline", "view_from": "auto"}  # split is not there for a new file
-    assert f"       Δ diff @base ({repo.base[:12]}, new file): +4 −0 ~0, view inline (auto)" in ok(dcli("status"))
+                 "changed": 0, "view": "inline", "view_from": "new file"}  # split is not there for a new file
+    assert f"       Δ diff @base ({repo.base[:12]}, new file): +4 −0 ~0, view inline (new file)" in ok(dcli("status"))
+    ok(dcli("edit", "1", "--diff-view", ""))  # no view asked: auto gives inline anyway
+    assert status(dcli)["steps"][0]["diff"]["view_from"] == "auto"
+    nv.command("let g:nvtour_diff_view = 'flip'")
+    try:
+        assert status(dcli)["steps"][0]["diff"]["view_from"] == "new file"
+    finally:
+        nv.command("unlet! g:nvtour_diff_view")
 
 
 def test_a_step_at_a_ref_with_a_diff(dcli, nv, repo):
@@ -546,7 +593,7 @@ label = "before"
 at = "a.c:5-11"
 diff = "base"
 diff_view = "split"
-expect = ["count++", "total++"]
+expect = ["count += 1", "total += 1"]
 [[step]]
 at = "m.lua:8-11"
 diff = "base"
@@ -581,7 +628,7 @@ def test_the_diff_follows_edits(dcli, nv, repo):
     tick = nv.exec_lua("return _G.nvtour.state.tour.steps[1].dv_tick")
     assert tick == nv.api.buf_get_changedtick(buf.handle)
     # an edit inside the range that does not move it: one more changed line
-    nv.api.buf_set_lines(buf.handle, 5, 6, False, ["{ /* edited */"])
+    nv.api.buf_set_lines(buf.handle, 7, 8, False, ["        return -2;"])
     assert status(dcli)["steps"][0]["diff"]["changed"] == 3
     # a line above the range moves it; the old lines stay the same
     nv.api.buf_set_lines(buf.handle, 0, 0, False, ["// new first line"])
@@ -592,11 +639,11 @@ def test_the_diff_follows_edits(dcli, nv, repo):
     assert nv.exec_lua("return _G.nvtour.state.tour.steps[1].dv_tick") == nv.api.buf_get_changedtick(buf.handle)
     # the file as it was: the diff as it was
     nv.api.buf_set_lines(buf.handle, 0, 1, False, [])
-    nv.api.buf_set_lines(buf.handle, 5, 6, False, ["{"])
+    nv.api.buf_set_lines(buf.handle, 7, 8, False, ["        return -1;"])
     d = status(dcli)["steps"][0]
     assert (d["l1"], d["diff"]["changed"]) == (5, 2)
     # a reload (:e!) after an edit: the diff of the file on disk
-    nv.api.buf_set_lines(buf.handle, 7, 8, False, ["        return -2;"])
+    nv.api.buf_set_lines(buf.handle, 9, 10, False, ["    return 1;"])
     assert status(dcli)["steps"][0]["diff"]["changed"] == 3
     nv.command(f"buffer {buf.handle}")
     nv.command("silent edit!")
@@ -611,3 +658,32 @@ def test_a_step_at_a_ref_after_a_diff_on_the_same_blob(dcli, nv):
     assert out[0] == "step 1/2: a.c:5-11 [info]  Δ base +0 −0 ~2"
     assert out[2:4] == ["step 2/2: a.c:13-14 @base [info]", "  13| /* old helper */"]
     assert len(nv.api.buf_get_lines(find_buf(nv, "nvtour://base/a.c").handle, 0, -1, False)) == 22
+
+
+def test_the_rpc_calls_of_a_command_share_one_budget(repo, monkeypatch, capsys):
+    assert nvtour_cli.budget_left(5.0, None) == 5.0  # no call yet: all of it
+    assert nvtour_cli.budget_left(5.0, 100.0, now=101.5) == 3.5
+    assert nvtour_cli.budget_left(5.0, 100.0, now=104.99) == nvtour_cli.RPC_MIN_TIMEOUT  # used up: a timeout, not a crash
+    assert nvtour_cli.budget_left(5.0, 100.0, now=120.0) == nvtour_cli.RPC_MIN_TIMEOUT
+    # edit FILE:... asks nvim about its step first; the edit itself gets only what is left
+    monkeypatch.chdir(repo.root)
+    calls = []
+
+    def fake_rpc(sock, timeout, cmd, payload):
+        calls.append((cmd, timeout))
+        if cmd == "step_base":
+            time.sleep(0.3)
+            return {"ok": True, "step": {"file": str(repo.root / "a.c")}}
+        return {"ok": True, "message": "edited"}
+
+    monkeypatch.setattr(nvtour_cli, "rpc", fake_rpc)
+    monkeypatch.setattr(nvtour_cli, "pick_socket", lambda *a, **k: ("/nonexistent.sock", "test"))
+    args = nvtour_cli.build_parser().parse_args(["--timeout", "2", "edit", "1", "a.c:3"])
+    assert nvtour_cli.run_remote(args, str(repo.root), {}) == 0
+    (c1, t1), (c2, t2) = calls
+    assert (c1, t1, c2) == ("step_base", 2.0, "edit") and 1.0 < t2 <= 1.7, calls
+    calls.clear()
+    args = nvtour_cli.build_parser().parse_args(["--timeout", "2", "edit", "1", "--label", "x"])
+    nvtour_cli.run_remote(args, str(repo.root), {})
+    assert calls == [("edit", 2.0)]  # no question first: the whole budget
+    assert capsys.readouterr().out == "edited\nedited\n"

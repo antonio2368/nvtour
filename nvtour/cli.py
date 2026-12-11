@@ -1272,18 +1272,33 @@ def wait_for_marks(sock: str, timeout: float, seconds: float) -> None:
         time.sleep(min(0.5, left))
 
 
+RPC_MIN_TIMEOUT = 0.1  # the last call of a command that used up its budget still gets this, and times out
+
+
+def budget_left(timeout: float, start: float | None, now: float | None = None) -> float:
+    """The time that is left of the one timeout budget of a command (safety rule 5) whose first RPC call
+    started at ``start`` (None: no call yet, all of it), at least RPC_MIN_TIMEOUT."""
+    if start is None:
+        return timeout
+    used = (time.monotonic() if now is None else now) - start
+    return max(RPC_MIN_TIMEOUT, timeout - used)
+
+
 def run_remote(args: argparse.Namespace, workspace: str, env: Mapping[str, str], sock: str | None = None) -> int:
-    """Commands that talk to the selected nvim instance (``sock``: already chosen)."""
+    """Commands that talk to the selected nvim instance (``sock``: already chosen). Their RPC calls share
+    one budget of ``--timeout`` seconds: ``edit`` can ask nvim about its step first (``step_of``)."""
     picked: list[str] = [sock] if sock else []
+    start: list[float] = []  # when the first RPC call started
 
     def step_of(n: int) -> dict[str, Any] | None:
         if not picked:
             picked.append(pick_socket(args, workspace, env)[0])
+        start.append(time.monotonic())
         return rpc(picked[0], args.timeout, "step_base", {"n": n}).get("step")
 
     cmd, payload = build_request(args, workspace, step_of)
     sock = picked[0] if picked else pick_socket(args, workspace, env)[0]
-    res = rpc(sock, args.timeout, cmd, payload)
+    res = rpc(sock, budget_left(args.timeout, start[0] if start else None), cmd, payload)
     if cmd == "diagram":
         res["lines"] = payload["lines"]  # the agent picks step ranges from them
     emit(args, res, format_result(args, res, workspace), sock)
