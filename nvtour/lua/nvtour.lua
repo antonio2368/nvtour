@@ -3317,9 +3317,9 @@ function dv.card(step)
   if not dv.flipped(step) then
     return { head, line }
   end
-  local flip = { { "old code ", "NvtourVia" }, { "@" .. d.ref, "NvtourVersion" } }
-  if not d then
-    flip = { { "suggested code", "NvtourVia" } }
+  local flip = { { "suggested code", "NvtourVia" } } -- the flip of a suggestion (no `d`: no base)
+  if d then
+    flip = { { "old code ", "NvtourVia" }, { "@" .. d.ref, "NvtourVersion" } }
   end
   if S.keys.flip then
     flip[#flip + 1] = { " · ", "NvtourNoteBorder" }
@@ -7167,8 +7167,8 @@ H.diff_view = function(a)
 end
 
 --- Swap the tour window of the current diff step between its new code and its old code (see "Diff
---- steps: flip"), with a fade of the rows that differ. In the inline and flip views; the split view
---- shows both sides already. Returns { ok, flipped, message }.
+--- steps: flip"), at once: no animation (a swap in place needs none). In the inline and flip views;
+--- the split view shows both sides already. Returns { ok, flipped, message }.
 H.flip = function()
   if S.dv_flip and not dv.flip_live() then
     dv.flip_end() -- its window shows another buffer now (the user's): only the state goes
@@ -7186,25 +7186,11 @@ H.flip = function()
   end
   if f then
     local win, shadow = f.win, f.shadow
-    local from = anim.capture(win)
-    if from then
-      from.step = shadow -- the fade draws it on the old view, and its marks go at the end
-    end
     S.dv_flip = nil
     local ok, err = pcall(dv.flip_swap, win, step, shadow, false)
     side.render()
     redraw_winbars()
-    local function done()
-      dv.flip_unmark(shadow)
-    end
-    local started = false
-    if ok and from then
-      local fine, s = pcall(anim.fade, win, from, step, done, nil)
-      started = fine and s
-    end
-    if not started then
-      done()
-    end
+    dv.flip_unmark(shadow)
     if not ok then
       fail("nvtour: cannot show the new code: " .. tostring(err), 5)
     end
@@ -7225,7 +7211,6 @@ H.flip = function()
   if not (win and api.nvim_win_get_buf(win) == step.buf) then
     return no("nvtour: the step is not in a window")
   end
-  local from = anim.capture(win)
   local shadow = dv.shadow(step, L, other)
   S.dv_flip = { step = step, win = win, shadow = shadow } -- first: the winbar and the card read it
   local ok, err = pcall(dv.flip_swap, win, step, shadow, true)
@@ -7235,9 +7220,6 @@ H.flip = function()
   end
   side.render()
   redraw_winbars()
-  if from then
-    pcall(anim.fade, win, from, shadow, function() end, nil)
-  end
   return { ok = true, flipped = true, message = step.diff and ("nvtour: old code @" .. step.diff.ref) or "nvtour: suggested code" }
 end
 

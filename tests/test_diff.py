@@ -1669,6 +1669,34 @@ def test_flip_in_the_side_view(dcli, nv, gutter, loaded, wide):
     assert not any(line.startswith("old code") for line in lines)
 
 
+def test_the_flip_has_no_animation(dcli, nv, gutter):
+    """A swap in place: no fade, also when the animations are on (a jump still fades)."""
+    ok(dcli("start", "No fade"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base", "--diff-view", "inline"))
+    nv.command("set termguicolors")
+    nv.exec_lua("_G.nvtour.state.animate = true")
+    try:
+        for want in (True, False):
+            assert flip(nv)["flipped"] is want
+            assert nv.exec_lua("return next(_G.nvtour.state.anims) == nil")  # no animation runs
+    finally:
+        nv.exec_lua("_G.nvtour.state.animate = nil")
+        nv.command("set notermguicolors")
+
+
+def test_flip_of_a_suggestion_in_the_side_view(dcli, nv, gutter, loaded, wide):
+    """The card line of a flipped suggestion (it has no base: the line read `d.ref` of nil)."""
+    ok(dcli("start", "Flip side"))
+    sg_step(dcli, "v.c:5-7", SUG, "--note", "Sum.")
+    res = flip(nv)
+    assert res["ok"] and res["flipped"], res
+    lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
+    assert "suggested code · <leader>wf real code" in lines
+    assert flip(nv)["message"] == "nvtour: new code"
+    lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
+    assert not any(line.startswith("suggested code") for line in lines)
+
+
 def test_the_flip_ends_before_the_step_changes(dcli, nv, gutter):
     ok(dcli("start", "Flip ends"))
     ok(dcli("step", "v.c:3-9", "--diff", "base", "--note", "Sum."))
