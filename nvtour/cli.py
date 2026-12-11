@@ -1114,7 +1114,7 @@ def format_chapter(args: argparse.Namespace, res: Mapping[str, Any]) -> str:
 
 
 def format_keys(keys: Mapping[str, str] | None) -> str:
-    order = ["next", "prev", "first", "last", "panel", "clear", "next_chapter", "prev_chapter", "peek", "view", "card", "range_style", "animate", "part_next", "part_prev"]
+    order = ["next", "prev", "first", "last", "panel", "clear", "next_chapter", "prev_chapter", "peek", "view", "card", "range_style", "diff_view", "animate", "part_next", "part_prev"]
     return ", ".join(f"{keys[k]} {k}" for k in order if keys and keys.get(k)) or "(none installed)"
 
 

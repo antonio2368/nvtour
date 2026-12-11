@@ -88,6 +88,7 @@ local DEFAULT_KEYS = {
   view = "<leader>wv",
   card = "<leader>ws",
   range_style = "<leader>wr",
+  diff_view = "<leader>wd",
   animate = "<leader>wa",
   part_next = "]r",
   part_prev = "[r",
@@ -1812,7 +1813,7 @@ local side = {
 -- (KEYS.tour) are installed when a tour starts and removed by clear. The keys of the marks
 -- (KEYS.always) stay while the runtime is loaded (see "Marks").
 local KEYS = {
-  tour = { "next", "prev", "first", "last", "panel", "clear", "next_chapter", "prev_chapter", "peek", "view", "card", "range_style", "animate", "part_next", "part_prev" },
+  tour = { "next", "prev", "first", "last", "panel", "clear", "next_chapter", "prev_chapter", "peek", "view", "card", "range_style", "diff_view", "animate", "part_next", "part_prev" },
   always = { "mark", "mark_note" },
 }
 
@@ -5151,6 +5152,9 @@ local function key_actions()
     range_style = function()
       run("range_style")
     end,
+    diff_view = function()
+      run("diff_view")
+    end,
     animate = function()
       run("animate")
     end,
@@ -6005,6 +6009,31 @@ H.range_style = function(a)
   S.view = "side"
   side.refresh()
   return { ok = true, range_style = style, view = "side", message = "nvtour: range style " .. style }
+end
+
+--- Set the diff view of the current step for the reader (S.dv_override): `a.mode` is "inline",
+--- "split" or "flip", "auto" (drops the choice), or empty: the next view after the one it has now
+--- (inline → split → flip → inline).
+H.diff_view = function(a)
+  local mode = (a.mode ~= "" and a.mode) or nil
+  if mode and mode ~= "auto" and not dv.VIEWS[mode] then
+    fail(("unknown diff view '%s' (inline, split, flip or auto)"):format(tostring(mode)), 2)
+  end
+  local step = S.tour.steps[S.tour.current]
+  if not (step and step.diff) then
+    fail("nvtour: not a diff step", 6)
+  end
+  if not mode then
+    local next_view = { inline = "split", split = "flip", flip = "inline" }
+    mode = next_view[dv.view(step, dv.info(step))]
+  end
+  if step.diff.missing and mode ~= "inline" and mode ~= "auto" then
+    fail("nvtour: a new file has only the inline view", 6)
+  end
+  S.dv_override[step] = mode ~= "auto" and mode or nil
+  side.refresh()
+  local view, from = dv.view(step, dv.info(step))
+  return { ok = true, view = view, view_from = from, message = "nvtour: diff view " .. view }
 end
 
 --- Draw the current step again with its focused part: the code, and the links of the card.
@@ -8704,6 +8733,11 @@ ucmd("NvtourRangeStyle", function(o)
   return dispatch("range_style", { style = o.args })
 end, { nargs = "?", complete = function()
   return side.STYLES
+end })
+ucmd("NvtourDiffView", function(o)
+  return dispatch("diff_view", { mode = o.args })
+end, { nargs = "?", complete = function()
+  return { "inline", "split", "flip", "auto" }
 end })
 ucmd("NvtourAnimate", function(o)
   return dispatch("animate", { mode = o.args })

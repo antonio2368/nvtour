@@ -1059,7 +1059,7 @@ def test_card_winbar_and_panel(dcli, nv, repo, wide):
     ok(dcli("step", "v.c:18"))
     lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
     at = lines.index(f"diff against base · {repo.base[:12]} · +0 −0 ~3")
-    assert lines[at + 1] == "view inline (auto)"
+    assert lines[at + 1] == "view inline (auto) · <leader>wd view"
     assert lines[at - 1] == f"repo {repo.root.name}"  # after the version lines
     assert " Δ base" in nv.exec_lua("return _G.nvtour.winbar()")
     panel = nv.api.buf_get_lines(find_buf(nv, "nvtour://panel").handle, 0, -1, False)
@@ -1071,9 +1071,58 @@ def test_card_winbar_and_panel(dcli, nv, repo, wide):
     assert (len("▶ 1. • 3-9".encode()), len("▶ 1. • 3-9 Δ".encode()), "NvtourVia") in hls
     ok(dcli("step", "new.c:1-4", "--diff", "base", "--jump"))
     lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
-    assert f"diff against base · {repo.base[:12]} · new file" in lines and "view inline (auto)" in lines
+    assert f"diff against base · {repo.base[:12]} · new file" in lines and "view inline (auto) · <leader>wd view" in lines
     ok(dcli("goto", "2"))
     assert "Δ" not in nv.exec_lua("return _G.nvtour.winbar()")
+
+
+# ---------------------------------------------------------------------------
+# The view key and :NvtourDiffView
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def notes(nv):
+    nv.exec_lua("_G.msgs = {}; _G.old_notify = vim.notify; vim.notify = function(m) table.insert(_G.msgs, m) end")
+    yield lambda: nv.exec_lua("return _G.msgs")
+    nv.exec_lua("vim.notify = _G.old_notify")
+
+
+def test_the_view_key(dcli, nv, gutter, notes):
+    ok(dcli("start", "Key"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base", "--note", "Sum."))
+
+    def view():
+        d = status(dcli)["steps"][0]["diff"]
+        return d["view"], d["view_from"]
+
+    assert view() == ("inline", "auto")
+    for want in ("split", "flip", "inline"):
+        nv.input("\\wd")
+        time.sleep(0.1)
+        assert view() == (want, "key") and notes()[-1] == f"nvtour: diff view {want}"
+        assert (len(old_rows(above(nv).get(4, []))) == 3) == (want != "flip")  # flip: no old lines
+    assert "view inline (key)" in ok(dcli("status"))
+    nv.command("NvtourDiffView flip")
+    assert view() == ("flip", "key")
+    nv.command("NvtourDiffView auto")  # the choice of the reader goes
+    assert view() == ("inline", "auto") and notes()[-1] == "nvtour: diff view inline"
+    assert nv.call("getcompletion", "NvtourDiffView ", "cmdline") == ["inline", "split", "flip", "auto"]
+    res = nv.exec_lua("return _G.nvtour.dispatch('diff_view', { mode = 'side' })")
+    assert not res["ok"] and res["code"] == 2 and "unknown diff view 'side'" in res["error"]
+    assert nv.exec_lua("return _G.nvtour.state.keys.diff_view") == "<leader>wd"
+    assert "<leader>wd diff_view" in ok(dcli("status"))
+    # a step without a diff, and a new file
+    ok(dcli("step", "v.c:18", "--jump"))
+    nv.input("\\wd")
+    time.sleep(0.1)
+    assert notes()[-1] == "nvtour: not a diff step"
+    ok(dcli("step", "new.c:1-4", "--diff", "base", "--jump"))
+    res = nv.exec_lua("return _G.nvtour.dispatch('diff_view', {})")
+    assert not res["ok"] and res["error"] == "nvtour: a new file has only the inline view"
+    assert nv.exec_lua("return _G.nvtour.dispatch('diff_view', { mode = 'inline' })")["view_from"] == "key"
+    ok(dcli("clear"))
+    assert nv.exec_lua("return _G.nvtour.dispatch('diff_view', {})")["error"] == "nvtour: not a diff step"
 
 
 def test_the_gutter_tabs_and_long_old_lines(dcli, nv, gutter):
