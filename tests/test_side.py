@@ -104,8 +104,11 @@ def test_card_follows_the_current_step_and_git(cli, nv, side, sandbox):
     assert lines[at + 1 : at + 3] == ["1 • one", "line 5"]
     marks = details(nv, "a.txt")
     below = next(d for d in marks if d.get("virt_lines") and not d.get("virt_lines_above"))
-    assert "suggested" in virt_text(below["virt_lines"]) and "new twelve" in virt_text(below["virt_lines"])
-    assert any(d.get("hl_group") == "NvtourStrike" for d in marks)  # the suggestion stays in the code
+    # The new line of the suggestion, then the bottom rule; the card says that it is a suggestion.
+    assert "new twelve" in virt_text(below["virt_lines"][:1]) and "──" in virt_text(below["virt_lines"][1:])
+    assert "suggested" not in virt_text(below["virt_lines"])
+    assert "suggested change · +1 −3 ~0" in lines
+    assert any(d.get("hl_group") == "NvtourStrike" for d in marks)  # the replaced lines stay in the code
     ok(cli("next"))
     _, lines = card(nv)
     assert "b.txt:10-12" in lines and lines[lines.index("Next  ]w") + 1] == "last step"

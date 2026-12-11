@@ -79,7 +79,8 @@ def test_key_opens_the_step_under_the_cursor(cli, nv, notes):
     text = "\n".join(peek_lines(nv))
     assert "◇ a.txt" in text
     assert "The second one has code." in text
-    assert "╭ suggested " in text and "│ + new twelve" in text and "│ + new thirteen" in text
+    assert "╭ suggested +2 −3 ~0 " in text and "│ - line 12 of a" in text  # the real lines, then the new ones
+    assert "│ +     new twelve" in text and "│ +     new thirteen" in text
     assert "→ next 3 · b.txt:10" in text
     assert nv.current.window.handle != wins[0]  # not focused
     assert nv.api.win_get_option(wins[0], "winhighlight") == "FloatBorder:NvtourFrameFix"

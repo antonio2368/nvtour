@@ -1586,25 +1586,29 @@ def test_suggest_shows_the_proposed_code(cli, nv):
     win = nv.current.window
     width = nv.call("getwininfo", win.handle)[0]["width"]
     rows = below_rows(nv, "a.txt", 5)
-    texts = ["".join(t for t, _ in line) for line in rows]
-    assert len(rows) == 4 and " suggested " in texts[0] and texts[-1].strip().startswith("╰")
-    # Up to 4 cells of the common indentation go: the new code is in the column of the old code.
-    assert [content(line) for line in rows[1:3]] == [
-        [["+ ", "NvtourSignFix"], ["    new five", "NvtourSuggest"]],
-        [["+ ", "NvtourSignFix"], ["    new six", "NvtourSuggest"]]]  # the tab is 8 spaces
+    # The new lines are virtual lines below l2 (the change ends there), with the add tint; no frame and no
+    # title. They are in the column of the code (the tab is 8 spaces). The gutter is in test_diff.py.
+    assert len(rows) == 2
+    assert [line[-2] for line in rows] == [  # the tint and the syntax group of the text
+        ["        new five", ["NvtourDiffAdd", "NvtourSuggest"]], ["        new six", ["NvtourDiffAdd", "NvtourSuggest"]]]
+    assert all(line[-1][1] == "NvtourDiffAdd" and line[-1][0].strip() == "" for line in rows)  # the padding
     assert all(sum(nv.call("strdisplaywidth", t) for t, _ in line) == width for line in rows)
+    # Both real lines are replaced: struck through (from the first non-blank character), the delete tint, "-".
     strike = sorted((m[1], m[2], m[3]["end_col"]) for m in step_marks(nv, "a.txt")
                     if m[3].get("hl_group") == "NvtourStrike")
-    assert strike == [(4, 0, 11), (5, 0, 11)]  # the replaced lines, from the first non-blank character
+    assert strike == [(4, 0, 11), (5, 0, 11)]
+    assert sorted(m[1] for m in step_marks(nv, "a.txt") if m[3].get("hl_group") == "NvtourDiffDelete") == [4, 5]
+    assert [m[3]["sign_text"] for m in step_marks(nv, "a.txt") if m[3].get("sign_hl_group") == "NvtourDiffSignDelete"] == ["-▎"] * 2
     data = json.loads(ok(cli("--json", "status")))
     assert data["steps"][0]["suggest"] == ["        new five", "\tnew six"]
-    assert "       + suggested: 2 lines" in ok(cli("status")).splitlines()
+    assert data["steps"][0]["suggested"] == {"added": 2, "deleted": 2, "changed": 0, "view": "inline", "view_from": "auto"}
+    assert "       + suggested: 2 lines, +2 −2 ~0, view inline (auto)" in ok(cli("status")).splitlines()
     # Another step is current: one line, and no strikethrough.
     ok(cli("step", "a.txt:9", "--jump"))
     rows = below_rows(nv, "a.txt", 5)
-    assert ["".join(c[0] for c in content(line)) for line in rows] == ["suggested: 2 lines"]
+    assert ["".join(c[0] for c in content(line)) for line in rows] == ["suggested: +2 −2 ~0"]
     assert not [m for m in step_marks(nv, "a.txt") if m[3].get("hl_group") == "NvtourStrike"]
-    # A line wider than the frame is cut with "…"; stdin works; '' removes the suggestion.
+    # A line wider than the window is cut with "…"; stdin works; '' removes the suggestion.
     ok(cli("edit", "1", "--suggest", "-", stdin="x" * 300 + "\n"))
     ok(cli("goto", "1"))
     rows = below_rows(nv, "a.txt", 5)
@@ -1625,10 +1629,13 @@ def test_suggest_has_syntax_colours(cli, nv, sandbox):
     try:
         ok(cli("start", "Colours"))
         ok(cli("step", "fix.lua:1", "--role", "fix", "--suggest", "local y = 2 -- note\n"))
-        line = content(below_rows(nv, "fix.lua", 0)[1])
-        groups = {t: g for t, g in line}
-        assert groups["local"].startswith("@keyword") and groups["2"].startswith("@number")
-        assert groups["-- note"].startswith("@comment")
+        # Each chunk has the add tint (or the word tint of a changed word) and the syntax group of the line
+        # in the proposed file.
+        line = below_rows(nv, "fix.lua", 0)[0]
+        groups = {t: g for t, g in line if isinstance(g, list)}
+        assert groups["local"][1].startswith("@keyword") and groups["2"][1].startswith("@number")
+        assert groups["-- note"][1].startswith("@comment")
+        assert groups["local"][0] == "NvtourDiffAdd" and groups["2"][0] == "NvtourDiffAddText"
     finally:
         ok(cli("clear"))
         nv.command("silent! bwipeout! fix.lua")

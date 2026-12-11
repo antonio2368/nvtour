@@ -42,6 +42,7 @@ local function new_state()
     refs = {}, -- [sha .. ":" .. file] = { buf, file, rel, ref, sha, lines }: buffers of steps at a git ref
     dv_cache = {}, -- [buf] = { tick, by = { [base key] = hunks } }: the diffs of the buffer (see "Diff steps")
     dv_override = setmetatable({}, { __mode = "k" }), -- [step] = the view that the reader chose for it
+    dv_sg = setmetatable({}, { __mode = "k" }), -- [step] = the proposed file of its suggestion (see dv.proposed)
     dv_split = nil, -- { win, tour_win, step, buf, new_buf, group, expect, cursor }: the window of the split view
     dv_flip = nil, -- { step, win, shadow }: the tour window shows the old code of the step (see "Diff steps: flip")
     diagrams = {}, -- [name] = { name, file, buf, lines, header, links = { { text, file, l1, l2 } } }
@@ -767,14 +768,18 @@ end
 
 --- The hunks of the whole file from `old` to `new` (lists of lines), with linematch, so a hunk
 --- with ca == cb pairs its lines one to one. A count of 0 gives the line before the change as its
---- start (sa or sb): `a` (or `b`) is then the line after it. nil when vim.diff fails.
-function dv.hunks(old, new)
+--- start (sa or sb): `a` (or `b`) is then the line after it. nil when vim.diff fails. `at`: the
+--- lists are the lines at..at+#list-1 of the whole files (the same lines before and after them), so
+--- the hunks are numbered as in the whole files (a suggestion: only the range differs).
+function dv.hunks(old, new, at)
   local diff = vim.text and vim.text.diff or vim.diff
   local ok, hunks = pcall(diff, dv.text(old), dv.text(new), { result_type = "indices", linematch = 60, algorithm = "histogram" })
   if not ok or type(hunks) ~= "table" then
     return nil
   end
+  at = at or 0
   for _, h in ipairs(hunks) do
+    h[1], h[3] = h[1] + at, h[3] + at
     h.a = h[2] == 0 and h[1] + 1 or h[1]
     h.b = h[4] == 0 and h[3] + 1 or h[3]
   end
@@ -820,7 +825,8 @@ end
 ---   its hunks (all old lines of a hunk are shown, also when the range cuts it). So deleted +
 ---   changed is the number of old lines that the inline view shows.
 --- - rows: the lines of the range; new_rows: those that are in a hunk.
-function dv.range(hunks, l1, l2, old, new)
+--- With `wide` (a suggestion: all hunks are in the range, a deletion at its edge too) each hunk is in it.
+function dv.range(hunks, l1, l2, old, new, wide)
   local stats = { added = 0, deleted = 0, changed = 0 }
   local r = { l1 = l1, l2 = l2, items = {}, cut = {}, blocks = {}, stats = stats, rows = l2 - l1 + 1, new_rows = 0 }
   local o1, o2, last_old = dv.map(hunks, l1), nil, nil -- last_old: the last old line of the hunks in it
@@ -837,10 +843,10 @@ function dv.range(hunks, l1, l2, old, new)
         offset = h.a + ca - h.b - cb
       end
     end
-    if h.b > l2 then
+    if h.b > l2 and not wide then
       break
     end
-    if (cb > 0 and b2 >= l1) or (cb == 0 and l1 <= h[3] and h[3] < l2) then
+    if wide or (cb > 0 and b2 >= l1) or (cb == 0 and l1 <= h[3] and h[3] < l2) then
       local kind = ca == 0 and "add" or cb == 0 and "delete" or "change"
       local item = { kind = kind, new = { h.b, b2 }, old = { h.a, h.a + ca - 1 }, pairs = {} }
       local shown = math.max(0, math.min(b2, l2) - math.max(h.b, l1) + 1) -- its new lines in the range
@@ -1014,19 +1020,110 @@ function dv.forget(buf)
   end
 end
 
---- The diff of `step` now (dv.range with `missing`), or nil: no diff, or no lines (lost, or the
---- buffer is not loaded).
+--- The proposed file of the suggestion of `step` (nil: no suggestion, or no lines): the lines of its
+--- buffer with l1-l2 replaced by the suggestion. { old = the lines of the buffer, lines = the
+--- proposed lines, hunks, buf }. The hunks are the diff of the two, made on the range only (the rest is the
+--- same). It is cached per (changedtick, l1, l2, suggestion) in S.dv_sg, so an edit gives a new one.
+function dv.proposed(step)
+  if not (step.suggest and not step.lost and valid_buf(step.buf) and api.nvim_buf_is_loaded(step.buf)) then
+    return nil
+  end
+  local tick = api.nvim_buf_get_changedtick(step.buf)
+  local c = S.dv_sg[step]
+  if c and c.tick == tick and c.l1 == step.l1 and c.l2 == step.l2 and c.suggest == step.suggest then
+    return c
+  end
+  local old = api.nvim_buf_get_lines(step.buf, 0, -1, false)
+  local l2 = math.min(step.l2, #old)
+  local lines = vim.list_slice(old, 1, step.l1 - 1)
+  vim.list_extend(lines, step.suggest)
+  vim.list_extend(lines, old, l2 + 1, #old)
+  c = {
+    tick = tick, l1 = step.l1, l2 = step.l2, suggest = step.suggest, old = old, lines = lines, buf = c and c.buf,
+    hunks = dv.hunks(vim.list_slice(old, step.l1, l2), step.suggest, step.l1 - 1),
+  }
+  S.dv_sg[step] = c
+  return c
+end
+
+--- The scratch buffer nvtour://suggest/N/FILE with the proposed file of `step` (dv.proposed), made when
+--- it does not exist and written again when the proposed file changed. nil without a suggestion.
+function dv.sg_buf(step)
+  local c = dv.proposed(step)
+  if not c then
+    return nil
+  end
+  if not (valid_buf(c.buf) and api.nvim_buf_is_loaded(c.buf)) then
+    if valid_buf(c.buf) then
+      pcall(api.nvim_buf_delete, c.buf, { force = true })
+    end
+    c.buf = api.nvim_create_buf(true, true)
+    unique_name(("nvtour://suggest/%d/%s"):format(step.n, relpath(step.file)), c.buf)
+    local bo = vim.bo[c.buf]
+    bo.buftype = "nofile"
+    bo.bufhidden = "hide" -- the extmarks must stay when it is not shown
+    bo.swapfile = false
+    -- Before the filetype, so FileType autocmds can see it; the file is the one of the step (as a ref buffer).
+    vim.b[c.buf].nvtour_ref = { ref = "suggested", file = step.file }
+    c.written = nil
+    bo.filetype = vim.bo[step.buf].filetype
+  end
+  if c.written ~= c.tick then
+    vim.bo[c.buf].modifiable = true
+    api.nvim_buf_set_lines(c.buf, 0, -1, false, c.lines)
+    vim.bo[c.buf].modifiable = false
+    vim.bo[c.buf].modified = false
+    c.written = c.tick
+  end
+  return c.buf
+end
+
+--- Forget the proposed file of `step` (it has no suggestion any more, or it is removed) and its buffer.
+function dv.sg_drop(step)
+  local c = S.dv_sg[step]
+  S.dv_sg[step] = nil
+  if c and valid_buf(c.buf) then
+    pcall(api.nvim_buf_delete, c.buf, { force = true })
+  end
+end
+
+--- The sides of the diff of `step`, or nil (no diff, or no lines: lost, or the buffer is not loaded):
+--- { hunks, old, new (lists of lines), real, l1, l2, wide }. `real` is the side that its buffer shows:
+--- "new" for a diff step (the old side is its base), "old" for a suggestion (the new side is the
+--- proposed file, dv.proposed). l1-l2 is the range on the new side.
+function dv.sides(step)
+  if step.diff then
+    if step.lost or not valid_buf(step.buf) or not api.nvim_buf_is_loaded(step.buf) then
+      return nil
+    end
+    local hunks, lines = dv.buf_hunks(step.buf, step.diff)
+    if not hunks then
+      return nil
+    end
+    return { hunks = hunks, old = dv.old_lines(step.diff), new = lines, real = "new", l1 = step.l1, l2 = step.l2 }
+  end
+  local c = dv.proposed(step)
+  if not (c and c.hunks) then
+    return nil
+  end
+  return { hunks = c.hunks, old = c.old, new = c.lines, real = "old", l1 = step.l1, l2 = step.l1 + #step.suggest - 1, wide = true }
+end
+
+--- True for a step that has a diff or a suggestion: the steps that dv draws.
+function dv.has(step)
+  return (step.diff or step.suggest) and true or false
+end
+
+--- The diff of `step` now (dv.range with `missing` and `real`), or nil: no diff, or no lines (lost,
+--- or the buffer is not loaded). The range is l1-l2 on the new side (dv.sides).
 function dv.info(step)
-  local d = step.diff
-  if not d or step.lost or not valid_buf(step.buf) or not api.nvim_buf_is_loaded(step.buf) then
+  local s = dv.sides(step)
+  if not s then
     return nil
   end
-  local hunks, lines = dv.buf_hunks(step.buf, d)
-  if not hunks then
-    return nil
-  end
-  local r = dv.range(hunks, step.l1, step.l2, dv.old_lines(d), lines)
-  r.missing = d.missing
+  local r = dv.range(s.hunks, s.l1, s.l2, s.old, s.new, s.wide)
+  r.missing = step.diff and step.diff.missing
+  r.real = s.real
   return r
 end
 
@@ -1048,6 +1145,21 @@ function dv.view(step, info)
     v, from = "inline", "new file"
   end
   return v, from
+end
+
+--- The suggestion of `step` for the CLI: { added, deleted, changed, view, view_from }; nil for a step
+--- without a suggestion. `info`: its dv.info (computed when nil).
+function dv.suggested(step, info)
+  if not step.suggest then
+    return nil
+  end
+  info = info or dv.info(step)
+  local view, from = dv.view(step, info)
+  local out = { view = view, view_from = from }
+  if info then
+    out.added, out.deleted, out.changed = info.stats.added, info.stats.deleted, info.stats.changed
+  end
+  return out
 end
 
 --- The diff of `step` for the CLI: { ref, sha, missing, o1, o2, added, deleted, changed, view,
@@ -1322,7 +1434,7 @@ local function sync_buf(buf)
   for _, s in ipairs(S.tour.steps) do
     if s.buf == buf then
       sync_step(s)
-      if s.diff and s.dv_tick ~= api.nvim_buf_get_changedtick(buf) then
+      if dv.has(s) and s.dv_tick ~= api.nvim_buf_get_changedtick(buf) then
         s.stale = true -- an edit changes its diff, also inside a range that did not move
       end
       stale = stale or s.stale == true
@@ -2630,28 +2742,6 @@ local function code_chunks(lines, buf)
   return out
 end
 
---- The suggested lines of `step` as chunk lines: tabs expanded, syntax colours, "+ " in front.
---- `shift` cells of the common indentation are removed (at most): the cells that the frame and the
---- "+ " take before the code, so the new code is in the column of the code that it replaces.
-local function suggest_lines(step, shift)
-  local ts = vim.bo[step.buf].tabstop
-  local lines, common = {}, shift
-  for _, l in ipairs(step.suggest) do
-    lines[#lines + 1] = expand_tabs(l, ts)
-    if lines[#lines]:find("%S") then
-      common = math.min(common, #lines[#lines]:match("^ *"))
-    end
-  end
-  for i, l in ipairs(lines) do
-    lines[i] = l:sub(math.min(common, #l:match("^ *")) + 1)
-  end
-  local out = {}
-  for i, chunks in ipairs(code_chunks(lines, step.buf)) do
-    out[i] = vim.list_extend({ { "+ ", "NvtourSign" .. cap(step.role) } }, chunks)
-  end
-  return out
-end
-
 --- The style of the virtual lines of a step: "frame" (the default) or "band" (vim.g.nvtour_note_style).
 local function note_style()
   return vim.g.nvtour_note_style == "band" and "band" or "frame"
@@ -2676,9 +2766,8 @@ end
 
 --- Make the virtual lines of a step stand out from the code with a border, without a background.
 --- `kind` is "block" (the links and the note of the current step: a frame ╭─╮ │ │ ╰─╯ in the role
---- colour), "suggest" (the suggested code: the same frame with the title "suggested"), "next" (the
---- line below the range: a "╶─" lead) or "collapsed" (a one-line note or the suggestion line of
---- another step: a grey "╶─" lead). Like the band, the lines start in the gutter.
+--- colour), "next" (the line below the range: a "╶─" lead) or "collapsed" (a one-line note or the
+--- diff or suggestion line of another step: a grey "╶─" lead). Like the band, the lines start in the gutter.
 --- The cells a note may take (vim.g.nvtour_note_width), or nil for the window width.
 local function note_width_limit()
   local limit = tonumber(vim.g.nvtour_note_width)
@@ -2691,12 +2780,10 @@ end
 -- local variables. Its frame of the suggested code is the one of the step, so `frame` shares it.
 local peek = {}
 
---- The rows of the frame around `lines` (chunk lists): "╭ suggested ───╮", "│ code │", "╰───╯", `inner`
---- cells wide, in the border group `B`. `kind` is "suggest" (with the title) or "block" (without);
---- `title` replaces the title.
-function peek.box(lines, B, role, kind, inner, title)
-  -- The suggestion has a title in its top border: "╭ suggested ───╮".
-  title = title or (kind == "suggest" and " suggested " or "")
+--- The rows of the frame around `lines` (chunk lists): "╭ title ───╮", "│ code │", "╰───╯", `inner`
+--- cells wide, in the border group `B`. `title` (default none) is in the top border.
+function peek.box(lines, B, role, inner, title)
+  title = title or ""
   local out = {
     {
       { "╭", B },
@@ -2732,8 +2819,8 @@ local function frame(lines, win, role, current, kind, nobar)
     return vim.list_extend(gutter_chunks(off, col, role, plain_hl), chunks)
   end
   local out = {}
-  if kind == "block" or kind == "suggest" then
-    for _, cells in ipairs(peek.box(lines, B, role, kind, inner)) do
+  if kind == "block" then
+    for _, cells in ipairs(peek.box(lines, B, role, inner)) do
       out[#out + 1] = row(cells)
     end
   else
@@ -2791,6 +2878,10 @@ end
 -- and a sign ("~" a line of a pair, "+" an added line) in the first cell of the sign; in the inline
 -- view the old lines of each block are virtual lines above its anchor row. Other steps get one
 -- collapsed line in the inline view.
+-- A suggestion (--suggest) is the same diff with the sides swapped: its buffer is the old side (the
+-- real lines: struck through, the delete tint, "-"), and the new side is the proposed file (the
+-- buffer with l1-l2 replaced, dv.proposed). Its new lines are the virtual lines of the inline view,
+-- right after the real lines of their block; `L.real` tells which side the buffer of the step shows.
 
 --- How a view is drawn: split draws the marks of flip in the tour window (its old lines are in a
 --- window of their own, see "Diff steps: the split view").
@@ -2809,21 +2900,24 @@ function dv.stats_text(info)
   return ("+%d −%d ~%d"):format(st.added, st.deleted, st.changed)
 end
 
---- How `step` shows its diff now, or nil (no diff, or no lines): { info, view, mode, hunks, old, new,
---- blocks, sign, virt }. A block is a run of adjacent items: its old lines a1-a2, its new lines b1-b2
+--- How `step` shows its diff now, or nil (no diff, or no lines): { info, view, mode, hunks, old, new, real,
+--- blocks, sign, virt }. `real`: the side that the buffer of the step shows ("new": a diff step; "old": a
+--- suggestion, whose new side is the proposed file, and whose virtual lines are its new lines). A block is a run of adjacent items: its old lines a1-a2, its new lines b1-b2
 --- and those in the range n1-n2, its anchor row (the first new line in the range; a pure deletion:
 --- the line after it) and its pairs by old line (pa) and by new line (pb). sign: [new line] = "~" or
 --- "+"; osign: [old line] = "-" for the old lines of the blocks; virt: [old line] = its block, for the
---- old lines that are virtual lines (inline only).
+--- old lines that are virtual lines (inline only). A suggestion has no virt; its block has `at`: the line
+--- of the buffer above which its new lines are virtual lines (nil: below l2). The range is the one of the
+--- new side: info.l1-info.l2 (a diff step: l1-l2 of the step).
 function dv.layout(step)
   local info = dv.info(step)
   if not info then
     return nil
   end
   local view = dv.view(step, info)
-  local hunks, new = dv.buf_hunks(step.buf, step.diff)
-  local L = { info = info, view = view, mode = dv.draw_mode(view), hunks = hunks, old = dv.old_lines(step.diff), new = new,
-    blocks = {}, sign = {}, osign = {}, virt = {} }
+  local sides = dv.sides(step)
+  local L = { info = info, view = view, mode = dv.draw_mode(view), hunks = sides.hunks, old = sides.old, new = sides.new,
+    real = sides.real, blocks = {}, sign = {}, osign = {}, virt = {} }
   local last
   for _, it in ipairs(info.items) do
     local blk = L.blocks[#L.blocks]
@@ -2838,15 +2932,18 @@ function dv.layout(step)
     last = it
   end
   for _, blk in ipairs(L.blocks) do
-    blk.n1, blk.n2 = math.max(blk.b1, step.l1), math.min(blk.b2, step.l2)
+    blk.n1, blk.n2 = math.max(blk.b1, info.l1), math.min(blk.b2, info.l2)
     blk.anchor = blk.n1 <= blk.n2 and blk.n1 or blk.b1
+    if L.real == "old" then
+      blk.at = blk.a2 < step.l2 and blk.a2 + 1 or nil
+    end
     for b = blk.n1, blk.n2 do
       L.sign[b] = blk.pb[b] and "~" or "+"
     end
     for a = blk.a1, blk.a2 do
       L.osign[a] = "-"
     end
-    if L.mode == "inline" then
+    if L.mode == "inline" and L.real == "new" then
       for a = blk.a1, blk.a2 do
         L.virt[a] = blk
       end
@@ -2868,9 +2965,15 @@ function dv.line_opts(L, l, opts, old)
   opts.sign_hl_group = ({ ["~"] = "NvtourDiffSignChange", ["-"] = "NvtourDiffSignDelete" })[mark] or "NvtourDiffSignAdd"
 end
 
---- The syntax chunks of the old lines of `step` (code_chunks), made once on the whole old file, so
---- a line out of its context (in a comment, a string) has its colours.
+--- The syntax chunks of the virtual side of `step` (code_chunks): the old lines of a diff step, the
+--- proposed file of a suggestion. Made once on the whole file, so a line out of its context (in a
+--- comment, a string) has its colours.
 function dv.syntax(step)
+  if not step.diff then
+    local c = dv.proposed(step)
+    c.syntax = c.syntax or code_chunks(c.lines, step.buf)
+    return c.syntax
+  end
   local key = step.diff.key
   if not dv.hl_cache[key] then
     dv.hl_cache[key] = code_chunks(dv.old_lines(step.diff), step.buf)
@@ -2952,8 +3055,9 @@ end
 --- The gutter of the old line `a` in window `win` (`off` cells): its number right-aligned in the
 --- number column, "-" in the first cell of the sign of the bar and, with `bar`, the bar in the role
 --- colour. Without a known bar column ('statuscolumn', signcolumn=no or number): "-" in the first
---- cell, and the number when it fits after it.
-function dv.gutter(win, off, a, bar, role)
+--- cell, and the number when it fits after it. `mark`: another mark than "-" ("+" or "~": a new
+--- line of a suggestion, which has no number: `a` is nil).
+function dv.gutter(win, off, a, bar, role, mark)
   if off <= 0 then
     return {}
   end
@@ -2964,7 +3068,7 @@ function dv.gutter(win, off, a, bar, role)
   for i = 1, off do
     cells[i] = { " ", "NvtourNoteBorder" }
   end
-  if wo.number or wo.relativenumber then
+  if a and (wo.number or wo.relativenumber) then
     local num = tostring(a)
     local s = off - 1 - #num -- as nvim draws it: right-aligned, one blank before the code
     if s > sign then
@@ -2973,7 +3077,8 @@ function dv.gutter(win, off, a, bar, role)
       end
     end
   end
-  cells[sign + 1] = { "-", "NvtourDiffSignDelete" }
+  mark = mark or "-"
+  cells[sign + 1] = { mark, ({ ["+"] = "NvtourDiffSignAdd", ["~"] = "NvtourDiffSignChange" })[mark] or "NvtourDiffSignDelete" }
   if col and bar then
     cells[col + 1] = { "▎", "NvtourSign" .. cap(role) }
   end
@@ -3043,9 +3148,12 @@ end
 --- The virtual line of old line `a` of block `blk`: the gutter (with a window), the code with its
 --- syntax colours on the delete tint, the changed words, the parts, the --expect marks and the focus
 --- dim, the "(a)" tag, then blank cells to the window width. `ctx`: { win, wi, bar, R, ts, vp, expects }.
+--- A suggestion has new lines as virtual lines: `a` is a line of the proposed file, with the add tint
+--- and words, "+" or "~" in the gutter and no number, and no parts or --expect marks.
 function dv.vline(step, L, blk, a, ctx)
-  local raw, bg = L.old[a] or "", dv.bg() and "NvtourDiffDelete" or nil
-  local pair, vp = blk.pa[a], ctx.vp
+  local sg = L.real == "old"
+  local raw, bg = (sg and L.new or L.old)[a] or "", dv.bg() and (sg and "NvtourDiffAdd" or "NvtourDiffDelete") or nil
+  local pair, vp = (sg and blk.pb or blk.pa)[a], ctx.vp
   local extra = { { "NvtourPartText", dv.find(raw, vp.texts[a]) }, { "NvtourMark" .. ctx.R, dv.find(raw, ctx.expects) } }
   if vp.set and vp.lit[a] ~= true then
     local bright, dim, col = dv.find(raw, vp.lit[a]), {}, 0 -- as on the real lines (see render_step)
@@ -3063,7 +3171,8 @@ function dv.vline(step, L, blk, a, ctx)
     end
     extra[3] = { "NvtourDim", dim }
   end
-  local chunks = dv.chunks(raw, dv.syntax(step)[a], ctx.ts, bg, "NvtourDiffDeleteText", pair and pair.words and pair.words.a, extra)
+  local words = pair and pair.words and (sg and pair.words.b or pair.words.a)
+  local chunks = dv.chunks(raw, dv.syntax(step)[a], ctx.ts, bg, sg and "NvtourDiffAddText" or "NvtourDiffDeleteText", words, extra)
   for _, c in ipairs(vp.tags[a] or {}) do
     chunks[#chunks + 1] = { c[1], bg and { bg, c[2] } or c[2] }
   end
@@ -3075,47 +3184,51 @@ function dv.vline(step, L, blk, a, ctx)
   if bg and w < room then
     chunks[#chunks + 1] = { (" "):rep(room - w), bg }
   end
-  return vim.list_extend(dv.gutter(ctx.win, ctx.wi.textoff, a, ctx.bar, step.role), chunks)
+  return vim.list_extend(dv.gutter(ctx.win, ctx.wi.textoff, not sg and a or nil, ctx.bar, step.role, sg and L.sign[a] or nil), chunks)
 end
 
---- Draw the diff of the current `step` (layout `L`) with `add` (see render_step): the changed words of
---- its new lines and, in the inline view, the old lines of each block above its anchor row (`bar`:
---- with the bar of the inline view in their gutter). Returns the old lines whose anchor row is l1, or
---- nil: they go into the extmark of the note (or of the rule of the side view), after it, so the
---- note always comes first.
+--- Draw the diff of the current `step` (layout `L`) with `add` (see render_step): the marks of the
+--- lines that its buffer shows (the changed words and tint of the new lines of a diff step; the same
+--- of the old lines of a suggestion) and, in the inline view, the lines of the other side as virtual
+--- lines (`bar`: with the bar of the inline view in their gutter). A diff step has its old lines above
+--- the anchor row of each block, a suggestion its new lines above the line after the block (`at`).
+--- Returns the virtual lines that go above l1, or nil: they go into the extmark of the note (or of
+--- the rule of the side view), after it, so the note always comes first; and the virtual lines of a
+--- suggestion that go below l2 (the caller puts them there, before the "next" line).
 function dv.draw(step, L, win, add, bar)
-  for _, blk in ipairs(L.blocks) do
-    for b = blk.n1, blk.n2 do
-      -- The tint is a highlight of the whole line (to the window edge with hl_eol), below the
-      -- words: a line_hl_group is put over the highlights of the characters and hides the words.
-      if dv.bg() then
-        add(b - 1, { end_row = b, end_col = 0, hl_group = "NvtourDiffAdd", hl_eol = true, priority = 110 })
-      end
-      local p = blk.pb[b]
-      for _, sp in ipairs(p and p.words and p.words.b or {}) do
-        add(b - 1, { end_col = sp[2], hl_group = "NvtourDiffAddText", priority = 130 }, sp[1])
-      end
-    end
+  local sg = L.real == "old"
+  if sg then
+    dv.old_marks(L, add, api.nvim_buf_line_count(step.buf))
+  else
+    dv.new_marks(L, add)
   end
   if L.mode ~= "inline" then
     return nil
   end
   local wi = valid_win(win) and vim.fn.getwininfo(win)[1] or nil
-  local ctx = { win = win, wi = wi, bar = bar, R = cap(step.role), ts = vim.bo[step.buf].tabstop, vp = dv.vparts(step, L),
-    expects = part.expect_list(step.expect) }
-  local top
+  local ctx = { win = win, wi = wi, bar = bar, R = cap(step.role), ts = vim.bo[step.buf].tabstop,
+    vp = sg and { tags = {}, texts = {}, lit = {} } or dv.vparts(step, L), expects = not sg and part.expect_list(step.expect) or nil }
+  local top, tail
   for _, blk in ipairs(L.blocks) do
     local lines = {}
-    for a = blk.a1, blk.a2 do
+    for a = (sg and blk.b1 or blk.a1), (sg and blk.b2 or blk.a2) do
       lines[#lines + 1] = dv.vline(step, L, blk, a, ctx)
     end
-    if #lines > 0 and blk.anchor == step.l1 then
+    local at = blk.anchor -- a suggestion: the line below the new lines of the block (nil: below l2)
+    if sg then
+      at = blk.at
+    end
+    if #lines == 0 then
+      -- nothing to draw (a deletion of a suggestion)
+    elseif at == nil then
+      tail = vim.list_extend(tail or {}, lines)
+    elseif at == step.l1 then
       top = vim.list_extend(top or {}, lines)
-    elseif #lines > 0 then
-      add(blk.anchor - 1, { virt_lines = lines, virt_lines_above = true, virt_lines_leftcol = wi ~= nil })
+    else
+      add(at - 1, { virt_lines = lines, virt_lines_above = true, virt_lines_leftcol = wi ~= nil })
     end
   end
-  return top
+  return top, tail
 end
 
 --- The box of the peek float of a diff step, `width` cells wide: each block as its old lines ("- ")
@@ -3127,7 +3240,9 @@ function dv.peek(step, width)
     return {}
   end
   local ts, bg = vim.bo[step.buf].tabstop, dv.bg()
-  local syn_old, syn_new = dv.syntax(step), code_chunks(L.new, step.buf)
+  local sg = L.real == "old" -- a suggestion: the buffer has the old lines, the proposed file the new ones
+  local virt, real = dv.syntax(step), code_chunks(sg and L.old or L.new, step.buf)
+  local syn_old, syn_new = sg and real or virt, sg and virt or real
   local rows = {} -- { sign, chunks } (sign nil: the line between two blocks)
   for k, blk in ipairs(L.blocks) do
     if k > 1 then
@@ -3167,8 +3282,9 @@ function dv.peek(step, width)
     end
     lines[#lines + 1] = chunks
   end
-  local title = (" diff @%s %s "):format(step.diff.ref, dv.stats_text(L.info))
-  return peek.box(lines, "NvtourFrame" .. cap(step.role), step.role, "block", width, title)
+  local stats = dv.stats_text(L.info)
+  local title = sg and (" suggested %s "):format(stats) or (" diff @%s %s "):format(step.diff.ref, stats)
+  return peek.box(lines, "NvtourFrame" .. cap(step.role), step.role, width, title)
 end
 
 --- The lines of the card about the diff of `step`:
@@ -3178,8 +3294,11 @@ end
 function dv.card(step)
   local d, info = step.diff, dv.info(step)
   local view, from = dv.view(step, info)
-  local head = { { "diff against ", "NvtourVia" }, { d.ref, "NvtourVersion" }, { " · " .. d.sha:sub(1, 12), "NvtourVia" } }
-  if d.missing then
+  local head = { { "suggested change", "NvtourVia" } }
+  if d then
+    head = { { "diff against ", "NvtourVia" }, { d.ref, "NvtourVersion" }, { " · " .. d.sha:sub(1, 12), "NvtourVia" } }
+  end
+  if d and d.missing then
     head[#head + 1] = { " · new file", "NvtourVia" }
   elseif info then
     local st = info.stats
@@ -3199,9 +3318,12 @@ function dv.card(step)
     return { head, line }
   end
   local flip = { { "old code ", "NvtourVia" }, { "@" .. d.ref, "NvtourVersion" } }
+  if not d then
+    flip = { { "suggested code", "NvtourVia" } }
+  end
   if S.keys.flip then
-    flip[3] = { " · ", "NvtourNoteBorder" }
-    flip[4] = { S.keys.flip .. " new code", "NvtourPanelProgress" }
+    flip[#flip + 1] = { " · ", "NvtourNoteBorder" }
+    flip[#flip + 1] = { S.keys.flip .. (d and " new code" or " real code"), "NvtourPanelProgress" }
   end
   return { head, line, flip }
 end
@@ -3220,7 +3342,7 @@ render_step = function(step, win)
   end
   step.extmark_ids = {}
   step.stale = nil
-  if step.diff and valid_buf(buf) then
+  if dv.has(step) and valid_buf(buf) then
     step.dv_tick = api.nvim_buf_get_changedtick(buf) -- the diff it was drawn with
   end
   if step.lost then
@@ -3231,8 +3353,8 @@ render_step = function(step, win)
     ids[#ids + 1] = api.nvim_buf_set_extmark(buf, ns, row, col or 0, opts)
   end
   local sided = side.on()
-  local L = current and step.diff and dv.layout(step) or nil -- the diff of the current step
-  local O = current and step.shadow_of and dv.layout(step.shadow_of) or nil -- a flip: the old side of the step
+  local L = current and dv.has(step) and dv.layout(step) or nil -- the diff of the current step
+  local O = current and step.shadow_of and dv.layout(step.shadow_of) or nil -- a flip: the other side of the step
   for l = step.l1, step.l2 do
     local sign = (current and not sided) and BAR_SIGN or nil
     if current and sided then
@@ -3245,23 +3367,28 @@ render_step = function(step, win)
       priority = 100,
     }
     if L then
-      dv.line_opts(L, l, opts)
+      dv.line_opts(L, l, opts, L.real == "old")
     elseif O then
-      dv.line_opts(O, l, opts, true)
+      dv.line_opts(O, l, opts, O.real == "new")
     end
     add(l - 1, opts)
   end
   if O then
-    dv.old_marks(O, add, api.nvim_buf_line_count(buf)) -- the tint and the changed words of the old lines
+    -- The tint and the changed words of the other side: the old lines of a diff step, the new lines of a suggestion.
+    (O.real == "new" and dv.old_marks or dv.new_marks)(O, add, api.nvim_buf_line_count(buf))
   end
   step.drawn_win = valid_win(win) and win or nil
-  local top = L and dv.draw(step, L, win, add, not sided) -- the old lines above l1
-  -- The lines that the suggestion replaces are struck through (from the first non-blank character).
+  local top, tail
+  if L then
+    top, tail = dv.draw(step, L, win, add, not sided) -- the virtual lines above l1, and below l2
+  end
+  -- The lines that the suggestion deletes or changes are struck through (from the first non-blank character).
   local function strike()
-    for i, line in ipairs(api.nvim_buf_get_lines(buf, step.l1 - 1, step.l2, false)) do
+    for l = step.l1, step.l2 do
+      local line = api.nvim_buf_get_lines(buf, l - 1, l, false)[1] or ""
       local first = line:find("%S")
-      if first then
-        add(step.l1 + i - 2, { end_col = #line, hl_group = "NvtourStrike", priority = 140 }, first - 1)
+      if first and L.osign[l] then
+        add(l - 1, { end_col = #line, hl_group = "NvtourStrike", priority = 140 }, first - 1)
       end
     end
   end
@@ -3354,9 +3481,9 @@ render_step = function(step, win)
     return tags
   end
   if sided then
-    side.draw(step, win, add, current, top)
+    side.draw(step, win, add, current, top, tail)
     if current then
-      if step.suggest then
+      if L and L.real == "old" then
         strike()
       end
       marks()
@@ -3389,26 +3516,21 @@ render_step = function(step, win)
   elseif top then
     add(step.l1 - 1, { virt_lines = top, virt_lines_above = true, virt_lines_leftcol = valid_win(win) })
   end
-  -- Below the range: the suggested code, then the "next" line. Other steps: one suggestion line.
+  -- Below the range: the new lines of a suggestion after l2, then the "next" line. Other steps: one
+  -- line with the stats of the diff or the suggestion.
   local below = { virt_lines = {} }
   local function put(opts)
     vim.list_extend(below.virt_lines, opts.virt_lines)
     below.virt_lines_leftcol = below.virt_lines_leftcol or opts.virt_lines_leftcol
   end
-  if step.suggest and current then
-    if framed then
-      put(frame(suggest_lines(step, 4), win, step.role, current, "suggest")) -- "│ " and "+ "
-    else
-      put(band(vim.list_extend({ { { "suggested", "NvtourLabel" .. R } } }, suggest_lines(step, 2)), win, step.role, current))
-    end
-  elseif step.suggest then
-    local n = #step.suggest
-    local line = { { ("suggested: %d line%s"):format(n, n == 1 and "" or "s"), "NvtourNoteCollapsed" } }
-    put(framed and frame({ line }, win, step.role, current, "collapsed") or band({ line }, win, step.role, current))
-  elseif step.diff and not current then
+  if tail then
+    put({ virt_lines = tail, virt_lines_leftcol = valid_win(win) })
+  end
+  if dv.has(step) and not current then
     local info = dv.info(step)
     if info then
-      local line = { { ("diff @%s: %s"):format(step.diff.ref, dv.stats_text(info)), "NvtourNoteCollapsed" } }
+      local text = step.diff and ("diff @%s: %s"):format(step.diff.ref, dv.stats_text(info)) or ("suggested: " .. dv.stats_text(info))
+      local line = { { text, "NvtourNoteCollapsed" } }
       put(framed and frame({ line }, win, step.role, current, "collapsed") or band({ line }, win, step.role, current))
     end
   end
@@ -3421,7 +3543,7 @@ render_step = function(step, win)
   if #below.virt_lines > 0 then
     add(step.l2 - 1, below)
   end
-  if step.suggest and current then
+  if L and L.real == "old" then
     strike()
   end
   if current then
@@ -3516,8 +3638,9 @@ end
 
 --- Draw the current step of the side view with `add(row, opts, col)` (see render_step): the range
 --- style, then below it the suggested code. Other steps get nothing more than their line numbers.
---- `top`: the old lines of a diff above l1 (dv.draw), after the rule.
-function side.draw(step, win, add, current, top)
+--- `top`: the old lines of a diff above l1 (dv.draw), after the rule. `tail`: the new lines of a
+--- suggestion below l2, before the bottom rule.
+function side.draw(step, win, add, current, top, tail)
   step.below = 0
   if not current then
     return
@@ -3534,7 +3657,7 @@ function side.draw(step, win, add, current, top)
   local function row(chunks)
     return vim.list_extend(info and gutter_chunks(off, nil, step.role, plain_hl) or {}, chunks)
   end
-  local above, below = {}, {}
+  local above, below = {}, vim.list_extend({}, tail or {})
   local title = side.title_chunks(step)
   if style.rules then
     local head, w = clip_chunks(title, inner - 8)
@@ -3542,7 +3665,7 @@ function side.draw(step, win, add, current, top)
     vim.list_extend(top, head)
     top[#top + 1] = { " " .. ("─"):rep(math.max(1, inner - 4 - w)), B }
     above[1] = row(top)
-    below[1] = row({ { ("─"):rep(inner), B } })
+    below[#below + 1] = row({ { ("─"):rep(inner), B } })
   end
   if style.spotlight then
     local count = api.nvim_buf_line_count(buf)
@@ -3554,9 +3677,6 @@ function side.draw(step, win, add, current, top)
       local last = api.nvim_buf_get_lines(buf, count - 1, count, false)[1] or ""
       add(step.l2, vim.tbl_extend("force", dim, { end_row = count - 1, end_col = #last }))
     end
-  end
-  if step.suggest then
-    vim.list_extend(below, frame(suggest_lines(step, 4), win, step.role, true, "suggest", true).virt_lines)
   end
   vim.list_extend(above, top or {})
   if #above > 0 then
@@ -3783,7 +3903,7 @@ function side.render()
     put(line)
   end
   spots.file = { row = file_row, col = 0, end_row = #lines - 1, end_col = #lines[#lines] }
-  if step.diff then
+  if dv.has(step) then
     for _, line in ipairs(dv.card(step)) do
       put(line)
     end
@@ -4371,6 +4491,8 @@ function M.winbar()
     if dv.flip_win(api.nvim_get_current_win()) then
       at = at .. " (old)" -- the flipped window shows the old code
     end
+  elseif step.suggest and dv.flip_win(api.nvim_get_current_win()) then
+    at = at .. " (suggested)" -- the flipped window shows the proposed file
   end
   local label = (step.label and step.label ~= "") and (" · " .. step.label) or ""
   -- In a %{} item the window of the bar is the current window (g:statusline_winid is not set).
@@ -5134,16 +5256,44 @@ end
 -- Filler lines (╱) make the rows of the two windows line up in the range (dv.align), and each view
 -- follows the other (dv.sync; not 'scrollbind': closed folds and virtual lines break it). The tour
 -- window keeps the marks of the flip view. While the window is open, S.dv_split = { win, tour_win,
--- step, buf, new_buf, side, group, expect, cursor }: `buf` is the buffer of the old side, `new_buf`
--- the buffer of the tour window, `side` the side of the tour window where the window is. nvtour made
--- the window, so it may close it. dv.split_sync is the one place that opens, reuses, moves or closes it.
+-- step, buf, new_buf, side, real, group, expect, cursor }: `buf` is the buffer of the extra window (the
+-- old side), `new_buf` the buffer of the tour window, `side` the side of the tour window where the
+-- window is. nvtour made the window, so it may close it. dv.split_sync is the one place that opens,
+-- reuses, moves or closes it.
+-- A suggestion uses the same code with the sides swapped (`real` = "old"): the tour window shows the
+-- real file (the old side, on the left), and the extra window, on the right of it, the proposed file
+-- (dv.sg_buf): the new side. dv.ends gives the window and the buffer of each side.
+
+--- The windows and buffers of the sides of the split `st`: new window, new buffer, old window, old buffer.
+function dv.ends(st)
+  if st.real == "old" then
+    return st.win, st.buf, st.tour_win, st.new_buf
+  end
+  return st.tour_win, st.new_buf, st.win, st.buf
+end
+
+--- The title of the extra window of `step` (its winbar and its top rule): "old @REF" or "suggested".
+function dv.split_title(step)
+  return step.diff and ("old @" .. step.diff.ref) or "suggested"
+end
+
+--- The range of the extra window of the diff layout `L`: the old lines of a diff step, the lines of the
+--- proposed file of a suggestion.
+function dv.extra_range(L)
+  if L.real == "old" then
+    return L.info.l1, L.info.l2
+  end
+  return L.info.o1, L.info.o2
+end
 
 --- The split that the current step needs now, or nil: { step, tour_win, ref, side } (`ref`: the
---- entry of S.refs of the old side). The tour window is `win` (from make_current), else the one of
---- the split, else the tour window of the step, when it shows the buffer of the step.
+--- entry of S.refs of the old side; nil for a suggestion, whose extra window is on the right). The tour
+--- window is `win` (from make_current), else the one of the split, else the tour window of the step,
+--- when it shows the buffer of the step.
 function dv.split_want(win)
   local step = S.tour.steps[S.tour.current]
-  if not (step and step.diff and not step.diff.missing and S.refs[step.diff.key]) then
+  local ref = step and step.diff and not step.diff.missing and S.refs[step.diff.key] or nil
+  if not (step and (ref or step.suggest)) then
     return nil
   end
   local info = dv.info(step)
@@ -5153,15 +5303,15 @@ function dv.split_want(win)
   local st = S.dv_split
   for _, w in ipairs({ win or false, st and st.tour_win or false, tour_win(step.buf) or false }) do
     if w and valid_win(w) and not vim.w[w].nvtour_diff_old and api.nvim_win_get_buf(w) == step.buf then
-      return { step = step, tour_win = w, ref = S.refs[step.diff.key], side = "left" }
+      return { step = step, tour_win = w, ref = ref, side = ref and "left" or "right" }
     end
   end
   return nil
 end
 
 --- The options of the old window `win` from the tour window `tw`, set again after each change of its
---- buffer (a window has other local values for another buffer). `ref`: the base, for the winbar.
-function dv.split_options(win, tw, ref)
+--- buffer (a window has other local values for another buffer). `title`: for the winbar.
+function dv.split_options(win, tw, title)
   local function set(name, value)
     api.nvim_set_option_value(name, value, { scope = "local", win = win })
   end
@@ -5176,18 +5326,18 @@ function dv.split_options(win, tw, ref)
   set("smoothscroll", true)
   -- A winbar in both windows or in neither, so the rows line up.
   local bar = api.nvim_get_option_value("winbar", { win = tw }) ~= ""
-  set("winbar", bar and ("%#NvtourVia# old @" .. sl_escape(ref)) or "")
+  set("winbar", bar and ("%#NvtourVia# " .. sl_escape(title)) or "")
 end
 
 --- Open the old window: `buf` in a split on `side` of the tour window `tw`, half as wide, without
---- the focus (`ref`: the base). Returns the new S.dv_split.
-function dv.split_open(buf, tw, side, ref)
+--- the focus (`title`: dv.split_title). Returns the new S.dv_split.
+function dv.split_open(buf, tw, side, title)
   -- noautocmd: BufWinEnter would draw the steps of the buffer for this window.
   local width = math.floor(api.nvim_win_get_width(tw) / 2)
   local win = api.nvim_open_win(buf, false, { split = side, win = tw, width = width, noautocmd = true })
   vim.w[win].nvtour_diff_old = true
-  dv.split_options(win, tw, ref)
-  local st = { win = win, tour_win = tw, buf = buf, side = side, group = api.nvim_create_augroup("nvtour_dv", { clear = true }) }
+  dv.split_options(win, tw, title)
+  local st = { win = win, tour_win = tw, buf = buf, side = side, real = side == "right" and "old" or "new", group = api.nvim_create_augroup("nvtour_dv", { clear = true }) }
   local function on(event, pattern, kind)
     api.nvim_create_autocmd(event, { group = st.group, pattern = pattern, callback = function(ev)
       pcall(_G.nvtour._dv_event, kind, ev) -- through _G: it survives a runtime upgrade
@@ -5252,10 +5402,10 @@ function dv.split_sync(opts)
   if not want then
     return
   end
-  local buf = ensure_ref_buf(want.ref)
+  local buf = want.ref and ensure_ref_buf(want.ref) or dv.sg_buf(want.step)
   local opened = st == nil
   if opened then
-    st = dv.split_open(buf, want.tour_win, want.side, want.step.diff.ref)
+    st = dv.split_open(buf, want.tour_win, want.side, dv.split_title(want.step))
   else
     for _, b in ipairs({ st.buf, st.new_buf }) do
       if b ~= buf and b ~= want.step.buf and valid_buf(b) then
@@ -5283,14 +5433,19 @@ function dv.split_sync(opts)
   dv.sync(st.tour_win)
 end
 
---- The marks of the old lines of `step` (layout `L`) in the old buffer `buf`: on the old lines of
---- each block the tint, the changed words and "-"; the old parts (the text, the "(a)" tag, the dim
+--- The marks of the other side of `step` (layout `L`) in the buffer `buf` of the extra window: on the old
+--- lines of each block the tint, the changed words and "-" (a suggestion: on the new lines the tint, the
+--- words, "+" and "~"); the old parts (the text, the "(a)" tag, the dim
 --- of a focus, as render_step draws them on the new lines) and the --expect texts in o1-o2.
 function dv.split_marks(step, L, buf)
   local function add(row, opts, col)
     api.nvim_buf_set_extmark(buf, S.ns_dv, row, col or 0, opts)
   end
   local count = api.nvim_buf_line_count(buf)
+  if L.real == "old" then
+    dv.new_marks(L, add, count, true) -- the proposed file: the tint, the words, "+" and "~"
+    return
+  end
   dv.old_marks(L, add, count, true)
   local tags, set, lit = {}, part.focused(step), {}
   for i, p in ipairs(step.parts or {}) do
@@ -5340,6 +5495,29 @@ function dv.split_marks(step, L, buf)
   end
 end
 
+--- The marks of the new lines of the blocks of layout `L` in the range with `add(row, opts, col)` (see
+--- render_step): the tint and the changed words. With `sign` also "+" or "~" as a sign of its own (in
+--- the window with the proposed file of a suggestion; the buffer of a diff step has it in the sign of
+--- the line, dv.line_opts). `count`: the lines of the buffer.
+function dv.new_marks(L, add, count, sign)
+  for _, blk in ipairs(L.blocks) do
+    for b = blk.n1, math.min(blk.n2, count or blk.n2) do
+      -- The tint is a highlight of the whole line (to the window edge with hl_eol), below the
+      -- words: a line_hl_group is put over the highlights of the characters and hides the words.
+      if dv.bg() then
+        add(b - 1, { end_row = b, end_col = 0, hl_group = "NvtourDiffAdd", hl_eol = true, priority = 110 })
+      end
+      local p = blk.pb[b]
+      if sign then
+        add(b - 1, { sign_text = p and "~" or "+", sign_hl_group = p and "NvtourDiffSignChange" or "NvtourDiffSignAdd", priority = 100 })
+      end
+      for _, sp in ipairs(p and p.words and p.words.b or {}) do
+        add(b - 1, { end_col = sp[2], hl_group = "NvtourDiffAddText", priority = 130 }, sp[1])
+      end
+    end
+  end
+end
+
 --- The marks of the old lines of the blocks of layout `L` with `add(row, opts, col)` (see render_step),
 --- in a buffer of `count` lines: the tint, the changed words and, with `sign`, "-" as a sign of its own
 --- (the shadow of a flip has it in the sign of the line, dv.line_opts).
@@ -5361,17 +5539,18 @@ function dv.old_marks(L, add, count, sign)
   end
 end
 
---- The rules of the old range of `step` (layout `L`) in the old window `win`, as the "rules" range
---- style draws them: "── old @REF · O1-O2 ───" above o1, and "─────" below o2.
+--- The rules of the range of the extra window `win` of `step` (layout `L`), as the "rules" range
+--- style draws them: "── old @REF · O1-O2 ───" above o1, and "─────" below o2 (a suggestion:
+--- "── suggested · L1-L2 ───").
 function dv.split_rules(step, L, win)
   local wi = vim.fn.getwininfo(win)[1]
   local room = wi.width - wi.textoff
   local limit = note_width_limit()
   local inner = math.max(10, limit and math.min(room, limit + 4) or room)
   local B = "NvtourFrame" .. cap(step.role)
-  local o1, o2 = L.info.o1, L.info.o2
+  local o1, o2 = dv.extra_range(L)
   local at = o2 < o1 and "no lines" or (o1 == o2 and tostring(o1) or (o1 .. "-" .. o2))
-  local head, w = clip_chunks({ { ("old @%s · %s"):format(step.diff.ref, at), B } }, inner - 8)
+  local head, w = clip_chunks({ { ("%s · %s"):format(dv.split_title(step), at), B } }, inner - 8)
   local top = vim.list_extend(gutter_chunks(wi.textoff, nil, step.role, plain_hl), { { "── ", B } })
   vim.list_extend(top, head)
   top[#top + 1] = { " " .. ("─"):rep(math.max(1, inner - 4 - w)), B }
@@ -5409,8 +5588,9 @@ function dv.split_anchors(step, L)
     end
     out[#out + 1] = { b, a }
   end
-  push(step.l1, L.info.o1)
-  local b = step.l1
+  local l1, l2 = L.info.l1, L.info.l2 -- the range on the new side
+  push(l1, L.info.o1)
+  local b = l1
   for _, blk in ipairs(L.blocks) do
     local s = blk.n1 <= blk.n2 and blk.n1 or blk.anchor
     for x = b, s - 1 do
@@ -5427,10 +5607,10 @@ function dv.split_anchors(step, L)
     b = blk.n1 <= blk.n2 and (blk.n2 + 1) or blk.anchor
     push(b, blk.a2 + 1)
   end
-  for x = b, step.l2 do
+  for x = b, l2 do
     push(x, dv.map(L.hunks, x))
   end
-  push(step.l2 + 1, L.info.o2 + 1)
+  push(l2 + 1, L.info.o2 + 1)
   return out
 end
 
@@ -5457,6 +5637,7 @@ end
 --- (with the virtual lines above it) goes as filler above the anchor of the shorter side. The rows are
 --- measured once, before any filler. `put(buf, line, lines, first)` adds virtual lines above a line.
 function dv.align(st, L, put)
+  local nw, nb, ow, ob = dv.ends(st)
   local anchors = dv.split_anchors(st.step, L)
   -- The pairs that dv.sync puts on one row: not an anchor whose next one has the same line on a
   -- side (an empty side of a block), as the filler of the next one goes above that line.
@@ -5470,19 +5651,19 @@ function dv.align(st, L, put)
   local rows = {}
   local f = anchors[1]
   for k, an in ipairs(anchors) do
-    rows[k] = { dv.row_at(st.tour_win, an[1], f[1]), dv.row_at(st.win, an[2], f[2]) }
+    rows[k] = { dv.row_at(nw, an[1], f[1]), dv.row_at(ow, an[2], f[2]) }
   end
-  local _, fill_new = dv.row_at(st.tour_win, f[1], f[1])
-  local _, fill_old = dv.row_at(st.win, f[2], f[2])
+  local _, fill_new = dv.row_at(nw, f[1], f[1])
+  local _, fill_old = dv.row_at(ow, f[2], f[2])
   local base_new, base_old = rows[1][1] - fill_new, rows[1][2] - fill_old
   local add_new, add_old = 0, 0 -- the fillers so far
   for k, an in ipairs(anchors) do
     local y_new, y_old = rows[k][1] - base_new + add_new, rows[k][2] - base_old + add_old
     if y_new < y_old then
-      put(st.new_buf, an[1], dv.fillers(st.tour_win, y_old - y_new), k == 1)
+      put(nb, an[1], dv.fillers(nw, y_old - y_new), k == 1)
       add_new = add_new + y_old - y_new
     elseif y_old < y_new then
-      put(st.buf, an[2], dv.fillers(st.win, y_new - y_old), k == 1)
+      put(ob, an[2], dv.fillers(ow, y_new - y_old), k == 1)
       add_old = add_old + y_new - y_old
     end
   end
@@ -5507,7 +5688,7 @@ function dv.split_draw()
     return
   end
   pcall(api.nvim__ns_set, S.ns_dv, { wins = { win, tw } }) -- without it: on all windows of the buffers
-  dv.split_options(win, tw, step.diff.ref)
+  dv.split_options(win, tw, dv.split_title(step))
   dv.split_folds()
   dv.split_marks(step, L, ob)
   -- The virtual lines of a buffer: one extmark per line (or below the last line), so their order is ours.
@@ -5522,8 +5703,9 @@ function dv.split_draw()
       { id = e.id, virt_lines = e.lines, virt_lines_above = key ~= "end", virt_lines_leftcol = true })
   end
   local top, bottom = dv.split_rules(step, L, win)
-  put(ob, L.info.o1, { top })
-  put(ob, L.info.o2 + 1, { bottom })
+  local e1, e2 = dv.extra_range(L)
+  put(ob, e1, { top })
+  put(ob, e2 + 1, { bottom })
   dv.align(st, L, put)
   dv.split_cursor()
 end
@@ -5539,12 +5721,12 @@ function dv.split_cursor()
     pcall(api.nvim_buf_del_extmark, st.buf, S.ns_dv, st.cursor)
     st.cursor = nil
   end
-  local hunks = api.nvim_win_get_buf(st.tour_win) == st.new_buf and dv.buf_hunks(st.new_buf, st.step.diff)
-  if not hunks then
+  local sides = api.nvim_win_get_buf(st.tour_win) == st.new_buf and dv.sides(st.step)
+  if not sides then
     return
   end
   local n = api.nvim_buf_line_count(st.buf)
-  local a = math.max(1, math.min(dv.map(hunks, api.nvim_win_get_cursor(st.tour_win)[1]), n))
+  local a = math.max(1, math.min(dv.map(sides.hunks, api.nvim_win_get_cursor(st.tour_win)[1], st.real == "old"), n))
   st.cursor = api.nvim_buf_set_extmark(st.buf, S.ns_dv, a - 1, 0, { end_row = a, end_col = 0, hl_group = "CursorLine", hl_eol = true, priority = 90 })
 end
 
@@ -5556,11 +5738,11 @@ function dv.split_folds()
     or api.nvim_win_get_buf(st.win) ~= st.buf then
     return
   end
-  local hunks = dv.buf_hunks(st.new_buf, st.step.diff)
-  if not hunks then
+  local sides = dv.sides(st.step)
+  if not sides then
     return
   end
-  dv.make_folds(st.win, dv.closed_folds(st.tour_win), hunks, api.nvim_buf_line_count(st.new_buf))
+  dv.make_folds(st.win, dv.closed_folds(st.tour_win), sides.hunks, api.nvim_buf_line_count(st.new_buf), st.real == "old")
 end
 
 --- The closed folds { l1, l2 } of window `win`, in the buffer that it shows.
@@ -5581,9 +5763,10 @@ function dv.closed_folds(win)
   end)
 end
 
---- Make the folds `closed` of the new side (a buffer of `n` lines) in window `win`, which shows the
---- old side: each one mapped through the hunks to old lines, as manual folds. No closed folds: no folds.
-function dv.make_folds(win, closed, hunks, n)
+--- Make the folds `closed` of a side (a buffer of `n` lines) in window `win`, which shows the other
+--- side: each one mapped through the hunks (`back`: from the old side to the new side), as manual
+--- folds. No closed folds: no folds.
+function dv.make_folds(win, closed, hunks, n, back)
   local on = api.nvim_buf_line_count(api.nvim_win_get_buf(win))
   api.nvim_win_call(win, function()
     local cursor = api.nvim_win_get_cursor(win)
@@ -5592,8 +5775,8 @@ function dv.make_folds(win, closed, hunks, n)
     end
     pcall(vim.cmd, "normal! zE")
     for _, f in ipairs(closed) do
-      local a1 = math.max(1, math.min(dv.map(hunks, f[1]), on))
-      local a2 = f[2] >= n and on or math.min(dv.map(hunks, f[2] + 1) - 1, on)
+      local a1 = math.max(1, math.min(dv.map(hunks, f[1], back), on))
+      local a2 = f[2] >= n and on or math.min(dv.map(hunks, f[2] + 1, back) - 1, on)
       if a2 >= a1 then
         vim.cmd(("%d,%dfold"):format(a1, a2))
         vim.cmd(("%d,%dfoldclose"):format(a1, a2))
@@ -5698,12 +5881,13 @@ function dv.sync(src)
       return -- the echo of the last sync
     end
   end
-  local hunks = dv.buf_hunks(st.new_buf, st.step.diff)
-  if not hunks then
+  local sides = dv.sides(st.step)
+  if not sides then
     return
   end
-  local back = src == st.win -- from the old side to the new side
-  local other = back and st.tour_win or st.win
+  local hunks = sides.hunks
+  local back = src ~= (dv.ends(st)) -- from the old side to the new side
+  local other = src == st.win and st.tour_win or st.win
   local n, n_src = api.nvim_buf_line_count(api.nvim_win_get_buf(other)), api.nvim_buf_line_count(api.nvim_win_get_buf(src))
   local want, anchor
   local height = api.nvim_win_get_height(src)
@@ -5734,12 +5918,12 @@ function dv.sync(src)
     end)
     st.expect = { win = other, topline = now.topline, topfill = now.topfill, leftcol = now.leftcol }
   end
-  if back and anchor then
+  if src == st.win and anchor then
     -- The tour window cannot start inside a wrapped line (its options are the user's), so the anchor
-    -- can be a row off there: the old window moves to it. Its WinScrolled then finds the tour window
+    -- can be a row off there: the extra window moves to it. Its WinScrolled then finds the tour window
     -- where it must be, and stops.
-    local r = dv.view_row(other, now, anchor[1])
-    local fix = dv.place(src, anchor[2], r, true)
+    local r = dv.view_row(other, now, anchor[back and 1 or 2])
+    local fix = dv.place(src, anchor[back and 2 or 1], r, true)
     if fix.topline ~= v.topline or fix.topfill ~= v.topfill or (fix.skipcol or 0) ~= (v.skipcol or 0) then
       fix.leftcol, fix.skipcol = v.leftcol, fix.skipcol or 0
       fix.lnum = dv.in_view(src, v.lnum, fix.topline + (fix.skipcol > 0 and 1 or 0))
@@ -5820,14 +6004,18 @@ function dv.flipped(step)
   return dv.flip_live() and S.dv_flip.step == step
 end
 
---- The shadow of the diff `step` (layout `L`) on the old buffer `buf`: a step on the old range
+--- The shadow of the diff `step` (layout `L`) on the other buffer `buf`: a step on the old range
 --- (with no old lines, the line where the new lines go) that takes the other fields from `step`. Its
 --- parts keep their letters: an old part is a part of its old lines, a new part on unchanged lines is
 --- on the old lines that they map to, and a new part on changed lines is left out (`gone`: no tag).
+--- For a suggestion the other buffer is the proposed file and the shadow is on its range; the parts
+--- of the real lines map to it in the same way.
 function dv.shadow(step, L, buf)
   local n = api.nvim_buf_line_count(buf)
-  local a1 = math.max(1, math.min(L.info.o1, n))
-  local a2 = math.max(a1, math.min(L.info.o2, n))
+  local sg = L.real == "old"
+  local r1, r2 = dv.extra_range(L)
+  local a1 = math.max(1, math.min(r1, n))
+  local a2 = math.max(a1, math.min(r2, n))
   local parts = {}
   for i, p in ipairs(step.parts or {}) do
     local q = { gone = true, spec = p.spec }
@@ -5837,15 +6025,15 @@ function dv.shadow(step, L, buf)
       local p1, p2 = part.lines(step, p)
       local changed = false
       for b = p1, p2 do
-        changed = changed or L.sign[b] ~= nil
+        changed = changed or (sg and L.osign or L.sign)[b] ~= nil
       end
       if not changed then
-        q = { o1 = dv.map(L.hunks, p1) - a1, o2 = dv.map(L.hunks, p2) - a1, text = p.text, spec = p.spec }
+        q = { o1 = dv.map(L.hunks, p1, sg) - a1, o2 = dv.map(L.hunks, p2, sg) - a1, text = p.text, spec = p.spec }
       end
     end
     parts[i] = q
   end
-  return setmetatable({ buf = buf, l1 = a1, l2 = a2, parts = parts, diff = false, shadow_of = step }, { __index = step })
+  return setmetatable({ buf = buf, l1 = a1, l2 = a2, parts = parts, diff = false, suggest = false, shadow_of = step }, { __index = step })
 end
 
 --- Delete the marks of the shadow `shadow`.
@@ -5882,7 +6070,9 @@ end
 --- user's (no 'smoothscroll'), so the view is as near as it can be. A range that is not in the view
 --- then is scrolled to.
 function dv.flip_swap(win, step, shadow, to_old)
-  local hunks = step.diff and dv.buf_hunks(step.buf, step.diff) or {}
+  local sides = dv.sides(step)
+  local hunks = sides and sides.hunks or {}
+  local back = to_old == (sides ~= nil and sides.real == "old") -- the lines go from the old side to the new side
   local src, dst = step, shadow
   if not to_old then
     src, dst = shadow, step
@@ -5898,15 +6088,17 @@ function dv.flip_swap(win, step, shadow, to_old)
   local closed = to_old and dv.closed_folds(win)
   local bar = api.nvim_get_option_value("winbar", { scope = "local", win = win }) == WINBAR
   local function map(l)
-    return math.max(1, math.min(dv.map(hunks, l, not to_old), n))
+    return math.max(1, math.min(dv.map(hunks, l, back), n))
   end
   local top, lnum = map(v.topline), map(v.lnum)
   anim.show(win, dst.buf, { topline = top, topfill = 0, lnum = lnum, col = v.col, leftcol = v.leftcol })
   if bar then
-    set_winbar(win) -- the first time in this window, the old buffer has the global value
+    -- The other buffer has the window options of the window that showed it last (the extra window of a
+    -- split has its own winbar): the winbar of nvtour again, not set_winbar (it keeps a winbar that is not ours).
+    api.nvim_set_option_value("winbar", WINBAR, { scope = "local", win = win })
   end
   if to_old then
-    dv.make_folds(win, closed, hunks, n_src)
+    dv.make_folds(win, closed, hunks, n_src, back)
     render_step(shadow, win)
   else
     -- An unfocus while it was flipped left the fold options of the buffer to restore when it comes
@@ -6339,6 +6531,7 @@ local function reset(keep_panel)
   S.refs = {} -- their buffers are deleted below with the other nvtour:// buffers
   S.dv_cache = {}
   S.dv_override = setmetatable({}, { __mode = "k" })
+  S.dv_sg = setmetatable({}, { __mode = "k" }) -- its buffers are deleted below with the other nvtour:// buffers
   dv.hl_cache = {}
   S.diagrams = {} -- the same
   S.diagram_split = nil
@@ -6412,6 +6605,7 @@ local function step_result(step, extra)
     lost = step.lost or nil,
     text = step_text(step),
     diff = dv.result(step),
+    suggested = dv.suggested(step),
     diff_view = step.diff_view,
     keys = installed_keys(),
   }
@@ -6667,7 +6861,6 @@ end
 --- The lines of the float for `step`, as chunk lists. Without a "◇" line from the arrival lines
 --- (the file is the one of the step before) the file is shown anyway: the peek is about one step.
 function peek.lines(step, width)
-  local R = cap(step.role)
   local out = arrival_lines(step, width)
   local head = (out[1] and out[1][1][1] == "## ") and 1 or 0 -- the chapter heading stays first
   if not (out[head + 1] and out[head + 1][1][1] == "◇ ") then
@@ -6682,11 +6875,8 @@ function peek.lines(step, width)
   if step.note and step.note ~= "" then
     vim.list_extend(out, note_chunks(step.note, width, true))
   end
-  if step.diff then
+  if dv.has(step) then
     vim.list_extend(out, dv.peek(step, width))
-  end
-  if step.suggest and valid_buf(step.buf) then
-    vim.list_extend(out, peek.box(suggest_lines(step, 4), "NvtourFrame" .. R, step.role, "suggest", width))
   end
   return vim.list_extend(out, next_lines(step, width))
 end
@@ -6940,7 +7130,7 @@ H.diff_view = function(a)
     fail(("unknown diff view '%s' (inline, split, flip or auto)"):format(tostring(mode)), 2)
   end
   local step = S.tour.steps[S.tour.current]
-  if not (step and step.diff) then
+  if not (step and dv.has(step)) then
     fail("nvtour: not a diff step", 6)
   end
   dv.flip_end()
@@ -6948,7 +7138,7 @@ H.diff_view = function(a)
     local next_view = { inline = "split", split = "flip", flip = "inline" }
     mode = next_view[dv.view(step, dv.info(step))]
   end
-  if step.diff.missing and mode ~= "inline" and mode ~= "auto" then
+  if step.diff and step.diff.missing and mode ~= "inline" and mode ~= "auto" then
     fail("nvtour: a new file has only the inline view", 6)
   end
   S.dv_override[step] = mode ~= "auto" and mode or nil
@@ -6972,7 +7162,7 @@ H.flip = function()
   local function no(msg)
     return { ok = true, flipped = false, message = msg }
   end
-  if not (step and step.diff) then
+  if not (step and dv.has(step)) then
     return no("nvtour: not a diff step")
   end
   if f then
@@ -7001,11 +7191,12 @@ H.flip = function()
     end
     return { ok = true, flipped = false, message = "nvtour: new code" }
   end
-  if step.diff.missing then
+  if step.diff and step.diff.missing then
     return no("nvtour: a new file has no old code")
   end
   local L = dv.layout(step)
-  if not (L and S.refs[step.diff.key]) then
+  local other = L and (step.diff and S.refs[step.diff.key] and ensure_ref_buf(S.refs[step.diff.key]) or dv.sg_buf(step))
+  if not other then
     return no("nvtour: the step has no lines")
   end
   if L.view == "split" then
@@ -7016,19 +7207,19 @@ H.flip = function()
     return no("nvtour: the step is not in a window")
   end
   local from = anim.capture(win)
-  local shadow = dv.shadow(step, L, ensure_ref_buf(S.refs[step.diff.key]))
+  local shadow = dv.shadow(step, L, other)
   S.dv_flip = { step = step, win = win, shadow = shadow } -- first: the winbar and the card read it
   local ok, err = pcall(dv.flip_swap, win, step, shadow, true)
   if not ok then
     dv.flip_end()
-    fail("nvtour: cannot show the old code: " .. tostring(err), 5)
+    fail("nvtour: cannot show the " .. (step.diff and "old" or "suggested") .. " code: " .. tostring(err), 5)
   end
   side.render()
   redraw_winbars()
   if from then
     pcall(anim.fade, win, from, shadow, function() end, nil)
   end
-  return { ok = true, flipped = true, message = "nvtour: old code @" .. step.diff.ref }
+  return { ok = true, flipped = true, message = step.diff and ("nvtour: old code @" .. step.diff.ref) or "nvtour: suggested code" }
 end
 
 --- Draw the current step again with its focused part: the code, and the links of the card.
@@ -7609,6 +7800,9 @@ H.edit = function(a)
     dv.warn(step.n, step.file, diff.ref, r)
   end
   rerender_all()
+  if a.suggest == "" then
+    dv.sg_drop(step) -- the split is closed now
+  end
   if a.jump then
     return step_goto(step.n)
   end
@@ -7646,6 +7840,7 @@ H.remove = function(a)
     S.tour.current = cur - 1
   end
   rerender_all()
+  dv.sg_drop(step) -- the split is closed now
   update_qf()
   render_panel()
   return { ok = true, removed = step.n, total = #S.tour.steps, current = S.tour.current }
@@ -8469,6 +8664,7 @@ H.status = function()
       expect = part.expect_list(s.expect),
       parts = part.specs(s),
       suggest = s.suggest,
+      suggested = dv.suggested(s),
       diff = dv.result(s),
       diff_view = s.diff_view,
       sheet = s.sheet and sheet_label(s.sheet) or nil,

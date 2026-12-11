@@ -1137,7 +1137,10 @@ def format_status(res: dict[str, Any], workspace: str) -> str:
             out.append(f"       ↓ {src}{': ' if src and via else ''}{via}")
         if s.get("suggest"):
             n = len(s["suggest"])
-            out.append(f"       + suggested: {n} line{'' if n == 1 else 's'}")
+            g = s.get("suggested") or {}
+            stats = f", {fmt_diff_stats(g)}" if g.get("added") is not None else ""
+            view = f", view {g['view']} ({g['view_from']})" if g.get("view") else ""
+            out.append(f"       + suggested: {n} line{'' if n == 1 else 's'}{stats}{view}")
         d = s.get("diff")
         if d:
             new = ", new file" if d.get("missing") else ""
@@ -1169,6 +1172,8 @@ def format_status(res: dict[str, Any], workspace: str) -> str:
     cur = next((s for s in res.get("steps") or [] if s["n"] == res.get("current")), None)
     if res.get("flipped") and cur and cur.get("diff"):
         out.append(f"flip: old code @{cur['diff']['ref']}")
+    elif res.get("flipped") and cur and cur.get("suggested"):
+        out.append("flip: suggested code")
     out.append(f"keys: {format_keys(res.get('keys'))}")
     if res.get("id"):
         out.append(f"nvim: {res['id']} (the nvtour ID; <leader>wi copies it)")

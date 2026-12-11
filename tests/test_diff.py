@@ -1858,3 +1858,427 @@ def test_the_messages_of_the_flip(dcli, nv, gutter, notes):
     time.sleep(0.1)
     assert notes()[-1] == "nvtour: new code" and not flipped(dcli)
     assert nv.call("exists", ":NvtourFlip") == 2
+
+
+# ---------------------------------------------------------------------------
+# Suggested code on the diff engine: the real lines are the old side, the suggestion the new side
+# ---------------------------------------------------------------------------
+
+# For v.c:5-7 (sum, diff, prod): line 5 changes (`+` to `*`: a pair), line 6 is deleted, line 7 stays,
+# and two lines are added at the end.
+SUG = ["    int sum = a * b;", "    int prod = a * b;", "    int extra = 0;", "    int more = 1;"]
+V_LINES = V_NEW.splitlines()
+
+
+def sg_step(dcli, at="v.c:5-7", suggest=SUG, *args):
+    return ok(dcli("step", at, "--suggest", "-", *args, stdin="\n".join(suggest) + "\n"))
+
+
+def proposed_of(l1, l2, suggest):
+    return V_LINES[: l1 - 1] + suggest + V_LINES[l2:]
+
+
+def sg_buf(nv):
+    return find_buf(nv, "nvtour://suggest/1/v.c").handle
+
+
+def below(nv, suffix="/v.c"):
+    """Row -> the virtual lines below it."""
+    return {d["row"]: d["virt_lines"] for d in dmarks(nv, suffix) if d.get("virt_lines") and not d.get("virt_lines_above")}
+
+
+def new_rows(lines):
+    """The virtual lines of new code (a "+" or "~" in the gutter), as text without the blanks at the end."""
+    return [vtext(line).rstrip() for line in lines if line[0][0] in "+~" and line[0][1].startswith("NvtourDiffSign")]
+
+
+def real_tints(nv):
+    """The rows with the delete tint, a highlight of the whole line below the words."""
+    out = []
+    for d in dmarks(nv):
+        assert d.get("line_hl_group") != "NvtourDiffDelete"
+        if d.get("hl_group") == "NvtourDiffDelete":
+            assert (d["col"], d["end_row"], d["end_col"], d["hl_eol"], d["priority"]) == (0, d["row"] + 1, 0, True, 110)
+            out.append(d["row"])
+    return sorted(out)
+
+
+def strikes(nv):
+    return sorted((d["row"], d["col"], d["end_col"]) for d in dmarks(nv) if d.get("hl_group") == "NvtourStrike")
+
+
+def test_a_suggestion_is_drawn_between_the_real_lines(dcli, nv, gutter):
+    ok(dcli("start", "Suggest"))
+    sg_step(dcli, "v.c:5-7", SUG, "--note", "Sum.")
+    # the real lines that change or go: struck from the first non-blank character, the delete tint, "-"
+    # before the bar, the changed word of the pair; line 7 stays as any line of the range
+    assert strikes(nv) == [(4, 4, 20), (5, 4, 21)] and all(d["priority"] == 140 for d in dmarks(nv) if d.get("hl_group") == "NvtourStrike")
+    assert real_tints(nv) == [4, 5] and tints(nv) == []  # no add tint on the real lines
+    assert signs(nv) == {4: ("-▎", "NvtourDiffSignDelete"), 5: ("-▎", "NvtourDiffSignDelete"), 6: (" ▎", "NvtourSignInfo")}
+    assert spans(nv, "NvtourDiffDeleteText") == [(4, 16, 17)] and spans(nv, "NvtourDiffAddText") == []  # the "+"
+    assert all(d["priority"] == 130 for d in dmarks(nv) if d.get("hl_group") == "NvtourDiffDeleteText")
+    vl = above(nv)
+    # the note above l1; the new line of the pair above the line after the old lines of its block (7)
+    assert sorted(vl) == [4, 6] and new_rows(vl[4]) == []
+    win = nv.call("getwininfo", nv.current.window.handle)[0]
+    assert [vtext(line).rstrip() for line in vl[6]] == ["~▎        int sum = a * b;"]
+    line = vl[6][0]
+    # the gutter: "~" in the first sign cell, the bar, blank number cells; the code with the add tint and the word
+    assert line[:3] == [["~", "NvtourDiffSignChange"], ["▎", "NvtourSignInfo"], ["    ", "NvtourNoteBorder"]]
+    assert width_of(nv, line) == win["width"] and line[-1][1] == "NvtourDiffAdd"
+    groups = {t: g for t, g in line[3:-1]}
+    assert groups["*"][0] == "NvtourDiffAddText" and groups["int"][0] == "NvtourDiffAdd"
+    if nv.exec_lua("return vim.treesitter.query.get('c', 'highlights') ~= nil"):
+        assert groups["int"][1].startswith("@type") and groups["sum"][1].startswith("@variable")
+    # the lines after the last real line go below l2, and `step.below` counts them
+    bl = below(nv)
+    assert list(bl) == [6] and new_rows(bl[6]) == ["+▎        int extra = 0;", "+▎        int more = 1;"]
+    assert all(line[0] == ["+", "NvtourDiffSignAdd"] and width_of(nv, line) == win["width"] for line in bl[6])
+    assert nv.exec_lua("return _G.nvtour.state.tour.steps[1].below") == 2
+    # the numbers of the new lines are blank (the lines are not in the file)
+    assert not any(c[1] == "NvtourDiffOldNr" for line in bl[6] + vl[6] for c in line)
+    # no frame, no title
+    assert not any("suggested" in vtext(line) for lines in list(vl.values()) + list(bl.values()) for line in lines)
+
+
+def test_a_suggestion_at_the_top_in_the_middle_and_a_deletion(dcli, nv, gutter):
+    ok(dcli("start", "Placement"))
+    # a pure addition before l1: above l1, after the note, in the same extmark
+    sg_step(dcli, "v.c:5-6", ["    int first = 0;", V_LINES[4], V_LINES[5]], "--note", "Top.")
+    vl = above(nv)
+    assert sorted(vl) == [4] and new_rows(vl[4]) == ["+▎        int first = 0;"] and "Top." in vtext(vl[4][1])
+    assert vtext(vl[4][-1]).startswith("+▎") and below(nv) == {}
+    assert strikes(nv) == [] and real_tints(nv) == [] and all(s[0][0] != "-" for s in signs(nv).values())
+    # a pure addition between two real lines: above the real line after it
+    ok(dcli("remove", "1"))
+    sg_step(dcli, "v.c:5-7", [V_LINES[4], V_LINES[5], "    int mid = 0;", V_LINES[6]])
+    vl = above(nv)
+    assert sorted(vl) == [6] and new_rows(vl[6]) == ["+▎        int mid = 0;"] and below(nv) == {}
+    assert nv.exec_lua("return _G.nvtour.state.tour.steps[1].below") == 0
+    # a deletion at the end of the range: the old lines are struck, there are no virtual lines
+    ok(dcli("remove", "1"))
+    sg_step(dcli, "v.c:5-7", [V_LINES[4]])
+    assert strikes(nv) == [(5, 4, 21), (6, 4, 21)] and real_tints(nv) == [5, 6] and above(nv) == {} and below(nv) == {}
+    assert signs(nv)[5] == ("-▎", "NvtourDiffSignDelete") and signs(nv)[4] == (" ▎", "NvtourSignInfo")
+    assert status(dcli)["steps"][0]["suggested"] == {"added": 0, "deleted": 2, "changed": 0, "view": "inline", "view_from": "auto"}
+    # the same code: nothing but the bar
+    ok(dcli("remove", "1"))
+    sg_step(dcli, "v.c:5-7", V_LINES[4:7])
+    assert strikes(nv) == [] and real_tints(nv) == [] and above(nv) == {} and below(nv) == {}
+    assert status(dcli)["steps"][0]["suggested"]["added"] == 0
+
+
+def test_the_note_the_card_and_the_other_steps_of_a_suggestion(dcli, nv, repo, wide):
+    ok(dcli("start", "Card"))
+    sg_step(dcli, "v.c:5-7", SUG, "--note", "Sum.")
+    ok(dcli("step", "v.c:18"))
+    lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
+    # step 1 is the current step in the card of the side view, then step 2: no suggestion line
+    ok(dcli("goto", "1"))
+    lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
+    at = lines.index("suggested change · +2 −1 ~1")
+    assert lines[at + 1] == "view inline (auto) · <leader>wd view · <leader>wf flip" and lines[at - 1] == f"repo {repo.root.name}"
+    ok(dcli("goto", "2"))
+    lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
+    assert not any(line.startswith("suggested change") for line in lines)
+    # side view: the new lines are in the range, before the bottom rule; nothing on other steps
+    ok(dcli("goto", "1"))
+    bl = below(nv)
+    assert [vtext(line).strip() for line in bl[6][:2]] == ["int extra = 0;", "int more = 1;"]  # no bar
+    assert set(vtext(bl[6][2]).strip()) == {"─"}
+    assert nv.exec_lua("return _G.nvtour.state.tour.steps[1].below") == 3
+    ok(dcli("goto", "2"))
+    assert not any(d["row"] < 9 and (d.get("virt_lines") or d.get("sign_text")) for d in dmarks(nv))
+
+
+def test_the_collapsed_line_and_the_peek_of_a_suggestion(dcli, nv, gutter):
+    ok(dcli("start", "Others"))
+    sg_step(dcli, "v.c:5-7", SUG, "--note", "Sum.")
+    ok(dcli("step", "v.c:18", "--jump"))
+    # another step is current: one line below l2 with the stats; nothing else (no strike, tint or sign)
+    bl = below(nv)
+    assert [vtext(content(line)) for line in bl[6]] == ["suggested: +2 −1 ~1"]
+    assert strikes(nv) == [] and real_tints(nv) == [] and not any(d["row"] < 8 and d.get("sign_text", " ")[0] in "-+~" for d in dmarks(nv))
+    assert nv.exec_lua("return _G.nvtour.state.tour.steps[1].below") == 0
+    ns = nv.exec_lua("_G.nvtour.dispatch('peek', { n = 1 }); return vim.api.nvim_create_namespace('nvtour_peek')")
+    buf = nv.exec_lua("return _G.nvtour.state.peek.buf")
+    lines = nv.api.buf_get_lines(buf, 0, -1, False)
+    at = next(i for i, t in enumerate(lines) if "╭ suggested +2 −1 ~1 " in t)
+    body = [t.strip("│ ").rstrip() for t in lines[at + 1 :]]
+    # the common indentation (4 cells) goes: each block has its old lines
+    # (the real ones) and then its new lines; no context lines, "⋯" between blocks
+    assert body[:6] == ["- int sum = a + b;", "- int diff = a - b;", "+ int sum = a * b;", "⋯",
+                        "+ int extra = 0;", "+ int more = 1;"]
+    marks = [m[3] | {"col": m[2]} for m in nv.api.buf_get_extmarks(buf, ns, [at + 1, 0], [at + 1, -1], {"details": True})]
+    assert any(m["hl_group"] == "NvtourDiffDeleteText" for m in marks) and any(m["hl_group"] == "NvtourDiffSignDelete" for m in marks)
+    marks = [m[3] for m in nv.api.buf_get_extmarks(buf, ns, [at + 3, 0], [at + 3, -1], {"details": True})]
+    assert any(m["hl_group"] == "NvtourDiffAddText" for m in marks) and any(m["hl_group"] == "NvtourDiffSignAdd" for m in marks)
+    nv.exec_lua("_G.nvtour.dispatch('peek', { n = 1 })")  # closes it
+
+
+def test_the_view_of_a_suggestion(dcli, nv, split):
+    ok(dcli("start", "Views"))
+    r = json.loads(ok(dcli("--json", "step", "v.c:5-7", "--suggest", "-", stdin="\n".join(SUG) + "\n")))
+    assert r["suggested"] == {"added": 2, "deleted": 1, "changed": 1, "view": "inline", "view_from": "auto"} and "diff" not in r
+    assert status(dcli)["steps"][0]["suggested"] == r["suggested"]
+    # auto: a rewrite of nine lines is a split (the same rule as for a diff)
+    ok(dcli("step", "v.c:18-26", "--suggest", "-", stdin="\n".join(f"// line {i}" for i in range(9)) + "\n"))
+    assert status(dcli)["steps"][1]["suggested"] == {"added": 9, "deleted": 9, "changed": 0, "view": "split", "view_from": "auto"}
+    # the view of the step, the option and the key of the reader, in this order
+    r = json.loads(ok(dcli("--json", "edit", "1", "--diff-view", "flip")))
+    assert (r["suggested"]["view"], r["suggested"]["view_from"], r["diff_view"]) == ("flip", "step", "flip")
+    r = json.loads(ok(dcli("--json", "edit", "1", "--diff-view", "")))
+    assert (r["suggested"]["view"], r["suggested"]["view_from"]) == ("inline", "auto")
+    ok(dcli("goto", "1"))
+    nv.command("let g:nvtour_diff_view = 'split'")
+    try:
+        assert status(dcli)["steps"][0]["suggested"]["view_from"] == "option" and old_win(dcli) is None  # not drawn yet
+        ok(dcli("goto", "2"))
+        ok(dcli("goto", "1"))
+        assert old_win(dcli)
+        res = nv.exec_lua("return _G.nvtour.dispatch('diff_view', { mode = 'flip' })")
+        assert res["ok"] and (res["view"], res["view_from"]) == ("flip", "key") and old_win(dcli) is None
+    finally:
+        nv.command("unlet g:nvtour_diff_view")
+    # the key cycles inline -> split -> flip -> inline, auto drops the choice
+    nv.exec_lua("_G.nvtour.dispatch('diff_view', { mode = 'inline' })")
+    seen = [nv.exec_lua("return _G.nvtour.dispatch('diff_view', {})")["view"] for _ in range(3)]
+    assert seen == ["split", "flip", "inline"]
+    nv.exec_lua("_G.nvtour.dispatch('diff_view', { mode = 'auto' })")
+    assert status(dcli)["steps"][0]["suggested"]["view_from"] == "auto"
+    ok(dcli("step", "v.c:3", "--jump"))  # a step with no diff and no suggestion
+    res = nv.exec_lua("return _G.nvtour.dispatch('diff_view', {})")
+    assert not res["ok"] and "not a diff step" in res["error"]
+
+
+def test_the_split_view_of_a_suggestion(dcli, nv, split):
+    ok(dcli("start", "Split"))
+    sg_step(dcli, "v.c:5-7", SUG, "--note", "Sum.")
+    nv.exec_lua("_G.nvtour.dispatch('diff_view', { mode = 'split' })")
+    tour, real = nv.current.window.handle, find_buf(nv, "/v.c").handle
+    lines, tick = nv.api.buf_get_lines(real, 0, -1, False), nv.api.buf_get_var(real, "changedtick")
+    win = status(dcli)["split"]["win"]
+    assert f"split: open (win {win})" in ok(dcli("status"))
+    # the tour window keeps the real buffer (the old side); the extra window is on its RIGHT, with the proposed file
+    assert win_buf(nv, tour) == real and win_buf(nv, win) == sg_buf(nv) and nv.current.window.handle == tour
+    assert nv.api.win_get_position(win)[1] > nv.api.win_get_position(tour)[1]
+    assert nv.api.win_get_position(win)[0] == nv.api.win_get_position(tour)[0]
+    assert wvar(nv, win, "nvtour_diff_old") is True and wvar(nv, tour, "nvtour_diff_old") is None
+    assert nv.api.buf_get_name(sg_buf(nv)).endswith("nvtour://suggest/1/v.c")
+    assert nv.api.buf_get_lines(sg_buf(nv), 0, -1, False) == proposed_of(5, 7, SUG)
+    opts = {o: nv.api.get_option_value(o, {"buf": sg_buf(nv)}) for o in ("buftype", "bufhidden", "filetype", "modifiable", "swapfile")}
+    assert opts == {"buftype": "nofile", "bufhidden": "hide", "filetype": "c", "modifiable": False, "swapfile": False}
+    assert nv.api.get_option_value("smoothscroll", {"win": win}) and not nv.api.get_option_value("smoothscroll", {"win": tour})
+    assert nv.api.get_option_value("winbar", {"win": win}) == "%#NvtourVia# suggested"  # the title of the window
+    # the real buffer is never written
+    assert nv.api.buf_get_lines(real, 0, -1, False) == lines and nv.api.buf_get_var(real, "changedtick") == tick
+    assert not nv.api.get_option_value("modified", {"buf": real}) and lines == V_LINES
+    # the tour window: the marks of the old side and the note, no virtual lines of new code
+    assert all(new_rows(vl) == [] for vl in above(nv).values()) and below(nv) == {}
+    assert real_tints(nv) == [4, 5] and strikes(nv) == [(4, 4, 20), (5, 4, 21)]
+    assert {r: s for r, s in signs(nv).items() if s[0] != " ▎"} == {4: ("-▎", "NvtourDiffSignDelete"), 5: ("-▎", "NvtourDiffSignDelete")}
+    # the proposed window: the add tint, the words and "~" or "+" (as a sign of their own) on the new lines 5, 7, 8
+    marks = dv_marks(nv, sg_buf(nv))
+    assert sorted(d["row"] for d in marks if d.get("hl_group") == "NvtourDiffAdd") == [4, 6, 7]
+    assert all(d["hl_eol"] and d["end_row"] == d["row"] + 1 and d["priority"] == 110 for d in marks if d.get("hl_group") == "NvtourDiffAdd")
+    assert {d["row"]: d["sign_text"] for d in marks if d.get("sign_text")} == {4: "~ ", 6: "+ ", 7: "+ "}
+    assert [(d["row"], d["col"], d["end_col"]) for d in marks if d.get("hl_group") == "NvtourDiffAddText"] == [(4, 16, 17)]
+    rules = {(d["row"], bool(d.get("virt_lines_above"))): [vtext(line).strip() for line in d["virt_lines"]] for d in marks if d.get("virt_lines")}
+    assert rules[(4, True)][-1].startswith("── suggested · 5-8 ─") and set(rules[(8, True)][0]) == {"─"}  # the rules of the range
+    # the rows of the pairs (new line, real line) line up: l1, the unchanged line, and l2 + 1
+    for b, a in [(5, 5), (6, 7), (9, 8)]:
+        assert screen_row(nv, win, b) == screen_row(nv, tour, a), (b, a)
+    # one view follows the other (the new side is the extra window now)
+    nv.exec_lua("local w = ...; vim.api.nvim_win_call(w, function() vim.fn.winrestview({ topline = 3, topfill = 0, lnum = 3 }) end)", tour)
+    nv.exec_lua("_G.nvtour._dv_sync(...)", tour)
+    assert view_of(nv, win)["topline"] == 3
+    nv.exec_lua("local w = ...; vim.api.nvim_win_call(w, function() vim.fn.winrestview({ topline = 6, topfill = 0, lnum = 6 }) end)", win)
+    nv.exec_lua("_G.nvtour._dv_sync(...)", win)
+    assert view_of(nv, tour)["topline"] == 7  # new line 6 (prod) is old line 7
+    assert view_of(nv, tour)["topfill"] == 0 and screen_row(nv, win, 6) == screen_row(nv, tour, 7)
+    # the cursor line of the tour window on its line in the proposed buffer: real line 7 is new line 6
+    nv.api.win_set_cursor(tour, [7, 0])
+    nv.exec_lua("vim.api.nvim_exec_autocmds('CursorMoved', {})")
+    assert [d["row"] for d in dv_marks(nv, sg_buf(nv)) if d.get("hl_group") == "CursorLine"] == [5]
+    # the folds of the tour window are mirrored (a closed fold of real lines 1-3 is the lines 1-3 here)
+    nv.api.win_set_cursor(tour, [1, 0])
+    nv.exec_lua("vim.api.nvim_win_call(..., function() vim.cmd('1,3fold') end)", tour)
+    nv.exec_lua("_G.nvtour.dispatch('goto', { n = 1 })")
+    assert nv.exec_lua("return vim.api.nvim_win_call(..., function() return vim.fn.foldclosed(2) end)", win) == 1
+    # a jump to another step: the window closes and the proposed buffer stays (the step is the same)
+    ok(dcli("step", "v.c:3", "--jump"))
+    assert old_win(dcli) is None and not nv.api.win_is_valid(win) and dv_marks(nv, sg_buf(nv)) == []
+    ok(dcli("goto", "1"))
+    win = old_win(dcli)
+    assert win and win_buf(nv, win) == sg_buf(nv)
+    assert nv.api.buf_get_lines(real, 0, -1, False) == lines and nv.api.buf_get_var(real, "changedtick") == tick
+    # --suggest '' closes the split and drops the proposed buffer
+    ok(dcli("edit", "1", "--suggest", ""))
+    assert old_win(dcli) is None and not nv.api.win_is_valid(win) and find_buf(nv, "nvtour://suggest/1/v.c") is None
+    assert real_tints(nv) == [] and strikes(nv) == []
+
+
+def test_the_flip_of_a_suggestion(dcli, nv, gutter):
+    ok(dcli("start", "Flip"))
+    sg_step(dcli, "v.c:5-7", SUG, "--note", "Sum.")
+    tour, real = nv.current.window.handle, find_buf(nv, "/v.c").handle
+    tick, before = nv.api.buf_get_var(real, "changedtick"), drawn(nv)
+    res = flip(nv)
+    assert res["ok"] and res["flipped"] and res["message"] == "nvtour: suggested code" and flipped(dcli)
+    assert "flip: suggested code" in ok(dcli("status"))
+    # the tour window shows the proposed buffer, with the step on its range 5-8 (new lines)
+    assert win_buf(nv, tour) == sg_buf(nv) and nv.api.buf_get_lines(sg_buf(nv), 0, -1, False) == proposed_of(5, 7, SUG)
+    m = [d["m"] | {"row": d["row"], "col": d["col"]} for d in [{"m": x[3], "row": x[1], "col": x[2]} for x in ns_marks(nv, "nvtour_steps", sg_buf(nv))]]
+    assert sorted(d["row"] for d in m if d.get("number_hl_group") == "NvtourNumberInfo") == [4, 5, 6, 7]
+    assert {d["row"]: (d["sign_text"], d["sign_hl_group"]) for d in m if d.get("sign_text")} == {
+        4: ("~▎", "NvtourDiffSignChange"), 5: (" ▎", "NvtourSignInfo"), 6: ("+▎", "NvtourDiffSignAdd"), 7: ("+▎", "NvtourDiffSignAdd")}
+    assert sorted(d["row"] for d in m if d.get("hl_group") == "NvtourDiffAdd") == [4, 6, 7]
+    assert [(d["row"], d["col"], d["end_col"]) for d in m if d.get("hl_group") == "NvtourDiffAddText"] == [(4, 16, 17)]
+    assert not any(d.get("hl_group") in ("NvtourStrike", "NvtourDiffDelete") for d in m)  # nothing of the real side
+    vl = {d["row"]: d["virt_lines"] for d in m if d.get("virt_lines_above")}
+    assert list(vl) == [4] and any("Sum." in vtext(line) for line in vl[4])  # the note above the new l1
+    assert [vtext(d["virt_text"]) for d in m if d.get("virt_text_pos") == "eol"] == ["  ← 1"]
+    assert "(suggested)" in nv.exec_lua("return _G.nvtour.winbar()")
+    # the real buffer has no marks of the step while it is not shown... (they stay: the step is drawn on it)
+    assert drawn(nv) == before and nv.api.buf_get_var(real, "changedtick") == tick
+    res = flip(nv)
+    assert res["ok"] and not res["flipped"] and res["message"] == "nvtour: new code"
+    assert win_buf(nv, tour) == real and not flipped(dcli) and drawn(nv) == before
+    assert [d for d in ns_marks(nv, "nvtour_steps", sg_buf(nv))] == [] and "(suggested)" not in nv.exec_lua("return _G.nvtour.winbar()")
+    assert nv.api.buf_get_lines(real, 0, -1, False) == V_LINES and nv.api.buf_get_var(real, "changedtick") == tick
+    # a flip ends before the step changes, and with `--suggest ''`
+    flip(nv)
+    ok(dcli("edit", "1", "--suggest", ""))
+    assert not flipped(dcli) and win_buf(nv, tour) == real and find_buf(nv, "nvtour://suggest/1/v.c") is None
+    assert real_tints(nv) == [] and strikes(nv) == []
+
+
+def test_an_edit_of_the_buffer_of_a_suggestion(dcli, nv, split):
+    ok(dcli("start", "Edit"))
+    sg_step(dcli, "v.c:5-7", SUG)
+    nv.exec_lua("_G.nvtour.dispatch('diff_view', { mode = 'split' })")
+    tour, real = nv.current.window.handle, find_buf(nv, "/v.c").handle
+    win = old_win(dcli)
+
+    def added():
+        return sorted(d["row"] for d in dv_marks(nv, sg_buf(nv)) if d.get("hl_group") == "NvtourDiffAdd")
+
+    assert added() == [4, 6, 7]
+    # line 5 becomes what the suggestion has: the pair is gone, in both windows
+    nv.api.buf_set_text(real, 4, 16, 4, 17, ["*"])
+    time.sleep(0.45)
+    assert status(dcli)["steps"][0]["suggested"] == {"added": 2, "deleted": 1, "changed": 0, "view": "split", "view_from": "key"}
+    assert real_tints(nv) == [5] and added() == [6, 7] and strikes(nv) == [(5, 4, 21)]
+    # a line out of the range: the proposed file follows it, and so does the step when it moves
+    nv.api.buf_set_lines(real, 0, 0, False, ["/* top */"])
+    time.sleep(0.45)
+    new = nv.api.buf_get_lines(real, 0, -1, False)
+    assert nv.api.buf_get_lines(sg_buf(nv), 0, -1, False) == new[:5] + SUG + new[8:]
+    st = status(dcli)["steps"][0]
+    assert (st["l1"], st["l2"]) == (6, 8) and old_win(dcli) == win and real_tints(nv) == [6] and added() == [7, 8]
+    # a range that is not what the suggestion replaces any more: the diff shows it
+    for r in (5, 6, 7):
+        nv.api.buf_set_text(real, r, 4, r, 7, ["foo"])
+    time.sleep(0.45)
+    sg = status(dcli)["steps"][0]["suggested"]
+    assert sg["deleted"] + sg["changed"] == 3 and real_tints(nv) == [5, 6, 7]
+    assert nv.api.buf_get_lines(sg_buf(nv), 0, -1, False) == new[:5] + SUG + new[8:]
+    # inline: the new lines follow the edit
+    nv.exec_lua("_G.nvtour.dispatch('diff_view', { mode = 'inline' })")
+    assert old_win(dcli) is None and any(new_rows(lines) for lines in list(above(nv).values()) + list(below(nv).values()))
+    nv.api.buf_set_text(real, 5, 4, 5, 7, ["int"])
+    nv.api.buf_set_text(real, 6, 4, 6, 7, ["int"])
+    nv.api.buf_set_text(real, 7, 4, 7, 7, ["int"])
+    time.sleep(0.45)
+    assert real_tints(nv) == [6]  # only the line that is not in the suggestion (the changed pair is gone, line 5 was edited before)
+
+
+def test_a_suggestion_never_changes_its_buffer(dcli, nv, split):
+    ok(dcli("start", "Read-only"))
+    sg_step(dcli, "v.c:5-7", SUG, "--note", "Sum.")
+    real = find_buf(nv, "/v.c").handle
+    tick = nv.api.buf_get_var(real, "changedtick")
+    for mode in ("split", "flip", "inline", "split"):
+        nv.exec_lua("_G.nvtour.dispatch('diff_view', { mode = ... })", mode)
+        if mode == "flip":
+            assert flip(nv)["flipped"]
+        assert nv.api.buf_get_lines(real, 0, -1, False) == V_LINES and nv.api.buf_get_var(real, "changedtick") == tick
+        assert not nv.api.get_option_value("modified", {"buf": real})
+    ok(dcli("edit", "1", "--suggest", "-", stdin="    int other = 0;\n"))
+    ok(dcli("goto", "1"))
+    assert nv.api.buf_get_lines(real, 0, -1, False) == V_LINES and nv.api.buf_get_var(real, "changedtick") == tick
+    assert not nv.api.get_option_value("modified", {"buf": real})
+    # the proposed buffer cannot be changed either
+    assert not nv.api.get_option_value("modifiable", {"buf": sg_buf(nv)})
+
+
+# (range, the suggestion, the pairs of a new line and a real line that must be on one row)
+SG_CASES = {
+    "change": ("v.c:5-7", SUG, [(5, 5), (6, 7), (9, 8)]),
+    "top": ("v.c:5-6", ["    int first = 0;", V_LINES[4], V_LINES[5]], [(6, 5), (7, 6), (8, 7)]),
+    "middle": ("v.c:5-7", [V_LINES[4], V_LINES[5], "    int mid = 0;", V_LINES[6]], [(5, 5), (6, 6), (8, 7), (9, 8)]),
+    "deletion": ("v.c:5-7", [V_LINES[4]], [(5, 5), (6, 8)]),
+}
+
+
+@pytest.mark.parametrize("view", ["side", "inline"])
+@pytest.mark.parametrize("case", list(SG_CASES))
+def test_the_rows_of_a_suggestion_line_up(dcli, nv, split, view, case):
+    nv.command(f"let g:nvtour_view = '{view}'")
+    try:
+        at, suggest, pairs = SG_CASES[case]
+        ok(dcli("start", "Rows"))
+        sg_step(dcli, at, suggest, "--note", "A note of the step.")
+        nv.exec_lua("_G.nvtour.dispatch('diff_view', { mode = 'split' })")
+        tour, win = nv.current.window.handle, old_win(dcli)
+        assert win and win_buf(nv, win) == sg_buf(nv)  # the proposed file: the new side, on the right
+        count = len(nv.api.buf_get_lines(sg_buf(nv), 0, -1, False))
+        real_count = len(V_LINES)
+        l1 = int(at.split(":")[1].split("-")[0])
+
+        checked = []
+
+        def check():
+            top = view_of(nv, tour)["topline"]
+            for b, a in pairs:
+                if top <= a <= real_count and b <= count:
+                    assert screen_row(nv, win, b) == screen_row(nv, tour, a), (b, a)
+                    checked.append((b, a))
+
+        check()
+        for top in (1, max(1, l1 - 1), l1, l1 + 1):
+            nv.exec_lua("local w, t = ...; vim.api.nvim_win_call(w, function() vim.fn.winrestview({ topline = t, topfill = 0, lnum = t }) end)", tour, top)
+            nv.exec_lua("_G.nvtour._dv_sync(...)", tour)
+            check()
+        assert len(checked) >= 3 * len(pairs)
+    finally:
+        nv.command("let g:nvtour_view = 'inline'")
+
+
+def test_the_marks_of_a_suggestion_in_the_flip_view(dcli, nv, gutter):
+    ok(dcli("start", "Flip view"))
+    sg_step(dcli, "v.c:5-7", SUG, "--note", "Sum.")
+    inline = (strikes(nv), real_tints(nv), signs(nv))
+    ok(dcli("edit", "1", "--diff-view", "flip"))
+    # the view "flip" draws the marks of the real lines only (the proposed file is the other side of the key)
+    assert (strikes(nv), real_tints(nv), signs(nv)) == inline and above(nv).keys() == {4}
+    assert all(new_rows(lines) == [] for lines in above(nv).values()) and below(nv) == {}
+    assert status(dcli)["steps"][0]["suggested"]["view"] == "flip"
+
+
+def test_a_flip_after_a_split_keeps_the_winbar(dcli, nv, split):
+    """The buffer of the extra window remembers the winbar of that window: the tour window must not get it."""
+    bar = "%{%v:lua.nvtour.winbar()%}"
+    ok(dcli("start", "Winbar"))
+    sg_step(dcli, "v.c:5-7", SUG)
+    ok(dcli("step", "v.c:18-26", "--diff", "base", "--diff-view", "split"))
+    for n in (1, 2):
+        ok(dcli("goto", str(n)))
+        tour = nv.current.window.handle
+        if n == 1:
+            nv.exec_lua("_G.nvtour.dispatch('diff_view', { mode = 'split' })")  # the diff step is a split already
+        assert old_win(dcli) and nv.api.get_option_value("winbar", {"win": tour}) == bar
+        nv.exec_lua("_G.nvtour.dispatch('diff_view', { mode = 'flip' })")
+        assert old_win(dcli) is None and flip(nv)["flipped"]
+        assert nv.api.get_option_value("winbar", {"win": tour}) == bar
+        assert not flip(nv)["flipped"] and nv.api.get_option_value("winbar", {"win": tour}) == bar
