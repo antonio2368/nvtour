@@ -5137,6 +5137,9 @@ function dv.split_options(win, tw, ref)
   set("cursorline", false) -- dv.split_cursor marks the line of the cursor of the tour window
   set("scrollbind", false) -- dv.sync moves the views
   set("cursorbind", false)
+  -- The view can start inside a wrapped line (skipcol), so dv.place can put a line on any row. Only
+  -- in this window: nvtour made it; the options of the tour window are the user's.
+  set("smoothscroll", true)
   -- A winbar in both windows or in neither, so the rows line up.
   local bar = api.nvim_get_option_value("winbar", { win = tw }) ~= ""
   set("winbar", bar and ("%#NvtourVia# old @" .. sl_escape(ref)) or "")
@@ -5566,6 +5569,10 @@ function dv.view_row(win, v, l)
   local n = api.nvim_buf_line_count(api.nvim_win_get_buf(win))
   local _, fill_top = rows_of(win, v.topline - 1)
   local hidden = fill_top - v.topfill -- the virtual lines above the top line that the view does not show
+  if (v.skipcol or 0) > 0 then -- 'smoothscroll': the first rows of the top line are not shown either
+    local info = vim.fn.getwininfo(win)[1]
+    hidden = hidden + math.floor(v.skipcol / math.max(1, info.width - info.textoff))
+  end
   local ok, h = pcall(api.nvim_win_text_height, win, { start_row = v.topline - 1, end_row = l <= n and (l - 1) or nil })
   local upto = ok and h.all or 0
   if l > n then
@@ -5575,9 +5582,11 @@ function dv.view_row(win, v, l)
   return upto - (all - fill) - hidden
 end
 
---- The view (topline, topfill) of `win` that puts the text of line `l` on row `r`, or as near as
---- it can (a wrapped line is not cut; above line 1 there is nothing).
-function dv.place(win, l, r)
+--- The view (topline, topfill, skipcol) of `win` that puts the text of line `l` on row `r`, or as
+--- near as it can (above line 1 there is nothing). With `cut` (the window has 'smoothscroll') the
+--- view can start inside a wrapped line above `l` (skipcol); else such a line is not cut, and `l`
+--- can be up to one line lower.
+function dv.place(win, l, r, cut)
   return api.nvim_win_call(win, function()
     local top = l
     local _, fill = rows_of(win, top - 1)
@@ -5596,6 +5605,12 @@ function dv.place(win, l, r)
         h = all - f
       end
       top, need = prev, need - h
+      if need < 0 and cut and fold == -1 then
+        -- Skip the first -need rows of the text of this line: each row has the text width of the
+        -- window (no 'showbreak' or 'breakindent' in the old window).
+        local info = vim.fn.getwininfo(win)[1]
+        return { topline = top, topfill = 0, skipcol = -need * math.max(1, info.width - info.textoff) }
+      end
       _, fill = rows_of(win, top - 1)
       if need <= fill then
         return { topline = top, topfill = math.max(0, need) }
@@ -5636,14 +5651,14 @@ function dv.sync(src)
   local back = src == st.win -- from the old side to the new side
   local other = back and st.tour_win or st.win
   local n, n_src = api.nvim_buf_line_count(api.nvim_win_get_buf(other)), api.nvim_buf_line_count(api.nvim_win_get_buf(src))
-  local want
+  local want, anchor
   local height = api.nvim_win_get_height(src)
   for _, an in ipairs(st.anchors or {}) do
     local s, o = an[back and 2 or 1], an[back and 1 or 2]
     if s >= v.topline and s <= n_src and o <= n then
       local r = dv.view_row(src, v, s)
       if r >= 0 and r < height then
-        want = dv.place(other, o, r)
+        want, anchor = dv.place(other, o, r, other == st.win), an
       end
       break
     end
@@ -5654,17 +5669,31 @@ function dv.sync(src)
     local _, fill = rows_of(other, top - 1)
     want = { topline = top, topfill = math.max(0, fill - (fill_src - v.topfill)) }
   end
-  want.leftcol = v.leftcol
+  want.leftcol, want.skipcol = v.leftcol, want.skipcol or 0
   local now = api.nvim_win_call(other, vim.fn.winsaveview)
-  if now.topline == want.topline and now.topfill == want.topfill and now.leftcol == want.leftcol then
-    return
+  if not (now.topline == want.topline and now.topfill == want.topfill and now.leftcol == want.leftcol
+    and (now.skipcol or 0) == want.skipcol) then
+    want.lnum = dv.in_view(other, now.lnum, want.topline + (want.skipcol > 0 and 1 or 0))
+    api.nvim_win_call(other, function()
+      vim.fn.winrestview(want)
+      now = vim.fn.winsaveview()
+    end)
+    st.expect = { win = other, topline = now.topline, topfill = now.topfill, leftcol = now.leftcol }
   end
-  want.lnum = dv.in_view(other, now.lnum, want.topline)
-  api.nvim_win_call(other, function()
-    vim.fn.winrestview(want)
-    now = vim.fn.winsaveview()
-  end)
-  st.expect = { win = other, topline = now.topline, topfill = now.topfill, leftcol = now.leftcol }
+  if back and anchor then
+    -- The tour window cannot start inside a wrapped line (its options are the user's), so the anchor
+    -- can be a row off there: the old window moves to it. Its WinScrolled then finds the tour window
+    -- where it must be, and stops.
+    local r = dv.view_row(other, now, anchor[1])
+    local fix = dv.place(src, anchor[2], r, true)
+    if fix.topline ~= v.topline or fix.topfill ~= v.topfill or (fix.skipcol or 0) ~= (v.skipcol or 0) then
+      fix.leftcol, fix.skipcol = v.leftcol, fix.skipcol or 0
+      fix.lnum = dv.in_view(src, v.lnum, fix.topline + (fix.skipcol > 0 and 1 or 0))
+      api.nvim_win_call(src, function()
+        vim.fn.winrestview(fix)
+      end)
+    end
+  end
 end
 
 --- The autocmds of the split (`kind`, the event `ev`): a scroll of one of its windows, a move of the

@@ -1234,6 +1234,9 @@ def screen_row(nv, win, line):
     upto = nv.api.win_text_height(win, {"start_row": top - 1, "end_row": line - 1})["all"]
     one = nv.api.win_text_height(win, {"start_row": line - 1, "end_row": line - 1})
     hidden = nv.api.win_text_height(win, {"start_row": top - 1, "end_row": top - 1})["fill"] - v["topfill"]
+    if v.get("skipcol"):  # 'smoothscroll': the first rows of the top line are not shown either
+        info = nv.call("getwininfo", win)[0]
+        hidden += v["skipcol"] // (info["width"] - info["textoff"])
     bar = 1 if nv.api.get_option_value("winbar", {"win": win}) else 0
     return nv.api.win_get_position(win)[0] + bar + upto - (one["all"] - one["fill"]) - hidden
 
@@ -1335,6 +1338,43 @@ def test_the_rows_line_up(dcli, nv, split, view, case):
         nv.exec_lua("local w, t = ...; vim.api.nvim_win_call(w, function() vim.fn.winrestview({ topline = t, topfill = 0, lnum = t }) end)", tour, top)
         assert view_of(nv, tour)["topline"] == top
         nv.exec_lua("_G.nvtour._dv_sync(...)", tour)
+        check()
+
+
+def test_the_rows_line_up_when_lines_wrap(dcli, nv, split):
+    """The old window is narrow, so its lines above the range wrap and the tour window's do not. A view
+    that starts at a line boundary then cannot put the anchor on its row: the old window starts inside
+    a wrapped line ('smoothscroll', skipcol). When the user scrolls the old window, the tour window
+    (whose options are the user's) cannot do that, so the old window moves to where the tour window
+    is."""
+    at, pairs = CASES["deletion"]
+    ok(dcli("start", "Wrap"))
+    ok(dcli("step", at, "--diff", "base", "--diff-view", "split"))
+    tour, win = nv.current.window.handle, old_win(dcli)
+    nv.command("set wrap")
+    nv.api.win_set_width(win, 19)  # 12 text cells: most old lines above the range wrap
+    nv.exec_lua("_G.nvtour._dv_sync(...)", tour)
+    assert nv.api.get_option_value("smoothscroll", {"win": win}) is True
+    assert nv.api.get_option_value("smoothscroll", {"win": tour}) is False  # the user's window
+
+    def check():
+        for b, a in pairs:
+            if view_of(nv, tour)["topline"] <= b and view_of(nv, win)["topline"] <= a:
+                assert screen_row(nv, tour, b) == screen_row(nv, win, a), (b, a, short(view_of(nv, tour)), short(view_of(nv, win)))
+
+    def short(v):
+        return {k: v[k] for k in ("topline", "topfill", "skipcol", "lnum")}
+
+    cut = 0
+    for top in range(1, 11):
+        nv.exec_lua("local w, t = ...; vim.api.nvim_win_call(w, function() vim.fn.winrestview({ topline = t, topfill = 0, lnum = t }) end)", tour, top)
+        nv.exec_lua("_G.nvtour._dv_sync(...)", tour)
+        check()
+        cut += view_of(nv, win)["skipcol"] > 0
+    assert cut  # at least one view starts inside a wrapped line
+    for top in range(1, 12):  # the user scrolls the old window
+        nv.exec_lua("local w, t = ...; vim.api.nvim_win_call(w, function() vim.fn.winrestview({ topline = t, topfill = 0, skipcol = 0, lnum = t }) end)", win, top)
+        nv.exec_lua("_G.nvtour._dv_sync(...)", win)
         check()
 
 
