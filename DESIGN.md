@@ -1034,7 +1034,7 @@ usual marks in `ns_steps`, and the fillers in `ns_dv`. On the old window (`dv.sp
 For a suggestion the marks of the extra window are the ones of the new side (`dv.new_marks` with `sign`): on each
 new line of a block the add tint, the changed words of a pair (`NvtourDiffAddText`) and `+` or `~` as a sign of
 its own (`NvtourDiffSignAdd`, `NvtourDiffSignChange`). The top rule is `── suggested · L1-L2 ───` (the range in
-the proposed file). The tour window has the marks of its real lines (`NvtourStrike`, the delete tint, the words, `-`),
+the proposed file). The tour window has the marks of its real lines (the delete tint, the words, `-`),
 and no virtual lines of new code.
 
 **Anchors and fillers.** `dv.split_anchors` gives pairs `{ new line, old line }` that must be on one screen row:
@@ -1157,9 +1157,7 @@ file). A part on a real line that the suggestion deletes or changes is left out 
    keeps the manual folds and the options of each buffer in the window, and gives them back when the buffer comes
    back. After the flip back, the folds of the new buffer are the ones of before.
 5. `render_step(shadow, win)` draws the old side.
-6. `anim.fade(win, from, shadow, done, nil)`: it is the same file at another version, so only the rows that differ
-   fade (see "Animation", "Rows that stay"). Without the animation (`anim.capture` gives nil) or without RGB
-   colours, the swap is drawn at once.
+6. There is no animation: a swap in place needs none (a jump to another step still fades).
 
 The winbar has ` Δ REF (old)` in the flipped window (a suggestion: ` (suggested)`, no ` Δ`). The card has a third diff line `old code @REF · <leader>wf
 new code` (a suggestion: `suggested code · <leader>wf real code`; the key part only when the key is installed), and its second line has `<leader>wf flip`.
@@ -1171,8 +1169,7 @@ of nvtour again after it shows the other buffer, in both directions, when the wi
 before. It sets that value itself and does not call `set_winbar`, which keeps a winbar that is not ours.
 
 **Back to the new code.** The same in reverse: `dv.flip_swap(win, step, shadow, false)` maps the view back (`dv.map`
-with `back`), shows the new buffer, deletes the marks of the shadow (after the fade), draws the step again, and
-fades. When `unfocus` ran while it was flipped, the fold options that the new buffer needs are restored then
+with `back`), shows the new buffer, deletes the marks of the shadow and draws the step again, at once. When `unfocus` ran while it was flipped, the fold options that the new buffer needs are restored then
 (`BufWinEnter` does not fire).
 
 **The flip ends before anything else changes the step.** `dv.flip_end(keep_win)` clears `S.dv_flip`, deletes the
@@ -1512,12 +1509,13 @@ buffers.
 **Inline drawing** (the current step: `render_step` → `dv.layout` → `dv.draw`). A block of the layout has `at`: the
 line of the buffer above which its new lines go, the first real line after the block when it is in `l1..l2`, else
 nil (the block ends at `l2`: below `l2`).
-- **Real lines that the suggestion deletes or changes** (`L.osign`): `NvtourStrike` from the first non-blank
-  character to the end of the line (`priority = 140`; strikethrough only, so the syntax colour stays), the delete
-  tint (`NvtourDiffDelete` as `hl_group` with `hl_eol`, `priority = 110`; never `line_hl_group`, which hides the
-  words), the changed words of a pair in `NvtourDiffDeleteText` (`priority = 130`), and `-` in the first cell of the
-  sign (`dv.line_opts` with `old`; the second cell keeps the bar or the bracket). `vim.g.nvtour_diff_bg = false`
-  leaves out the tint. A real line that stays has nothing more than the other lines of the range.
+- **Real lines that the suggestion deletes or changes** (`L.osign`): the delete tint (`NvtourDiffDelete` as
+  `hl_group` with `hl_eol`, `priority = 110`; never `line_hl_group`, which hides the words), the changed words of a
+  pair in `NvtourDiffDeleteText` (`priority = 130`), and `-` in the first cell of the sign (`dv.line_opts` with
+  `old`; the second cell keeps the bar or the bracket). There is no strike on the tint: it makes the code hard to
+  read. `vim.g.nvtour_diff_bg = false` leaves out the tint; then these lines get `NvtourStrike` from the first
+  non-blank character to the end of the line (`priority = 140`; strikethrough only, so the syntax colour stays), so
+  they still have a mark of their own. A real line that stays has nothing more than the other lines of the range.
 - **New lines** are virtual lines (`dv.vline`, the function of the old lines of a diff step, with the add colours):
   the gutter has `+` (`~` for the new line of a pair) in the first sign cell (`NvtourDiffSignAdd`,
   `NvtourDiffSignChange`), the bar in the inline view and blank number cells (the line is not in the file);
@@ -1532,7 +1530,7 @@ nil (the block ends at `l2`: below `l2`).
   below `l2` before the "next" line (the side view: before the bottom rule); `step.below` counts them, so
   `scroll_to` sees them. A pure addition before `l1` (`at = l1`) goes above `l1` in the extmark of the note, after
   it (the side view: after the top rule), as the old lines of a diff step. A pure deletion has no virtual line: the
-  real lines are struck.
+  real lines have the delete tint.
 - The frame titled ` suggested ` is gone. The card says it (below).
 - **Other steps.** The inline view has one collapsed line below `l2`, `╶─ suggested: +3 −2 ~1`
   (`NvtourNoteCollapsed`, in the frame or the band; instead of `suggested: N lines`). The side view has nothing.
@@ -1543,8 +1541,8 @@ nil (the block ends at `l2`: below `l2`).
 **Views.** `dv.view` works as for a diff step: `diff_view` of the step (the CLI and the schema accept it with
 `suggest`), the key `<leader>wd` (`H.diff_view`: the current step must be a diff step or have a suggestion),
 `vim.g.nvtour_diff_view`, else `dv.auto` of the diff of the suggestion (a rewrite of a block is `split`). The
-flip key works too. In the views `split` and `flip` the tour window has the marks of the real lines only (strike,
-tint, words, `-`) and no virtual lines of new code.
+flip key works too. In the views `split` and `flip` the tour window has the marks of the real lines only (tint,
+words, `-`) and no virtual lines of new code.
 - **Split** (`dv.split_want` with `side = "right"`). The tour window keeps the real buffer. The extra window is on
   its right and shows the proposed buffer (`dv.sg_buf`); nothing is copied. The marks of the new side (the add tint,
   the words and `+` or `~` as a sign of its own) are on the proposed buffer, and its rules are `── suggested ·
@@ -1567,7 +1565,7 @@ above is the inline view. In the side view (`render_step` → `side.draw`):
 - **Every step:** the line numbers (`number_hl_group`) only. No note, link line, chapter line, eol marker
   or collapsed line of a suggestion or a diff.
 - **Current step:** the range style and the `--expect` marks (as inline). A suggestion is drawn as in "Suggested
-  code", without the gutter bar: the strike, the tint and `-` on the real lines that go, and its new lines as
+  code", without the gutter bar: the tint and `-` on the real lines that go, and its new lines as
   virtual lines between the real lines. The new lines that go below `l2` come before the bottom rule, and a pure
   addition above `l1` comes after the top rule. `step.below` counts the lines below `l2` (the new lines and the
   rule) for `scroll_to`. A diff step has its tints, signs and old lines (§6, "Diff steps"): the old lines come

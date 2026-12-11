@@ -35,7 +35,7 @@ Neovim in parallel. You step through the tour with `]w` / `[w`.
 | 🔍 **Focus** | Folds or dims all code that is not related to the tour. |
 | 🔁 **Changes as a step** | `--diff GITREF` shows a range with its old code in the same step: the old lines above the new ones, a light tint, and the changed words marked. |
 | 🕰️ **Old code as a step** | `--ref GITREF` puts a step on a file as it is at a git ref, also a deleted file. |
-| ✏️ **Suggested fix** | `--suggest` shows the code that would replace a range as a diff on the range: the lines that go are struck through, and the new lines are between them, with syntax colours. It has the `inline`, `split` and `flip` views of a diff step. The file does not change. |
+| ✏️ **Suggested fix** | `--suggest` shows the code that would replace a range as a diff on the range: the lines that go have a red tint, and the new lines are between them, with syntax colours. It has the `inline`, `split` and `flip` views of a diff step. The file does not change. |
 | 🔀 **Read-only diffs** | Shows a file against a git ref, another file or stdin. |
 | 🗺️ **Diagrams as steps** | Renders Mermaid or Graphviz to Unicode text above the code. Steps can point to its lines, and `<CR>` on a label opens the code. |
 | ✅ **Self-checking ranges** | `--expect TEXT` stops a wrong line number before it shows the wrong code. |
@@ -515,7 +515,7 @@ the card hides it too. A hidden card keeps the side view, so the code stays clea
 the inline view.
 
 In the code, every step keeps its coloured line numbers. The current step also keeps its suggested code (the
-struck-through lines and the new lines between them) and the underlined `--expect` texts (the Watch list of the
+tinted lines that go and the new lines between them) and the underlined `--expect` texts (the Watch list of the
 card), and gets a **range style**:
 
 | style | what it draws |
@@ -701,7 +701,7 @@ EOF
 The suggestion is drawn as a diff on the range, in the code itself. There is no frame:
 
 ```
--▎ 19         r̶e̶f̶r̶e̶s̶h̶(̶k̶e̶y̶)̶;̶                       ← a line that the suggestion removes: struck through, with a tint
+-▎ 19         refresh(key);                       ← a line that the suggestion removes: a red tint and a `-`
 +▎            it->second.expires_at += ttl;          ← a new line: between the real lines, no line number
  ▎ 20         return it->second.value;               ← a line that stays: as it is
 ```
@@ -710,7 +710,7 @@ The suggestion is drawn as a diff on the range, in the code itself. There is no 
   have no line number.
 - **Which lines.** `--suggest` replaces the whole range, so give all the new lines, also the ones that do not
   change. nvtour compares them with the real lines. A line that is the same shows as it is. A line that goes
-  is struck through (from its first character), with the delete tint and a `-` sign. A new line is a virtual
+  has the delete tint and a `-` sign (with `vim.g.nvtour_diff_bg = false` it is struck through instead). A new line is a virtual
   line with the add tint and a `+` sign, right after the real lines that it replaces (new lines at the end of
   the range are below it). When a new line is much like a real line, it has a `~` sign, and the changed words
   are marked on both lines. Syntax colours come from treesitter, in the language of the file. Without a parser
@@ -1059,7 +1059,7 @@ In the names below, `{...}` is one of `Fault`, `Flow`, `Fix`, `Context`, `Info`.
 | `NvtourDiffSignAdd`, `NvtourDiffSignDelete`, `NvtourDiffSignChange` | the `+`, `-` and `~` signs |
 | `NvtourDiffOldNr` | the numbers of the old lines |
 | `NvtourDiffFiller` | the `╱` filler lines of the `split` view |
-| `NvtourStrike`, `NvtourSuggest` | the lines that a suggestion replaces (strikethrough), code without a syntax group |
+| `NvtourStrike`, `NvtourSuggest` | the lines that a suggestion replaces, when `nvtour_diff_bg` is off (strikethrough); code without a syntax group |
 | `NvtourNote`, `NvtourNoteCode`, `NvtourNoteBold` | the note of the current step |
 | `NvtourNoteCollapsed` | one-line note of the other steps |
 | `NvtourNoteBorder` | note border |

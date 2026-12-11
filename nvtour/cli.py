@@ -195,7 +195,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--part-text", metavar="TEXT", action=PartText,
                    help="an expression in the lines of the --part just before it, dotted in the code")
     p.add_argument("--via", metavar="TEXT", help="why the tour goes to this step from the step before it (or from --from N)")
-    p.add_argument("--suggest", metavar="TEXT", help="code that would replace the range, shown below it (read-only), "
+    p.add_argument("--suggest", metavar="TEXT", help="code that would replace the range, shown as a diff on the range (read-only), "
                    "or - to read stdin")
     p.add_argument("--from", dest="from_", type=positive_int, metavar="N", help="the link (--via) comes from step N, not from the step before")
     p.add_argument("--at", type=int, metavar="N", help="insert as step N instead of appending")
