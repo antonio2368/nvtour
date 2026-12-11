@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import clean_env
-from test_integration import find_buf, ok
+from test_integration import content, find_buf, ns_marks, ok
 
 from nvtour import cli as nvtour_cli
 from nvtour import gitutil
@@ -92,6 +92,70 @@ end
 return M
 """
 NEW_C = "int added(void)\n{\n    return 1;\n}\n"  # not at "base": a new file
+# v.c, for the drawing: old lines 5-7 change (3 pairs, a renamed variable each); old lines 11-15 are
+# deleted between new lines 10 and 11; new lines 13-14 are added; old lines 23-27 are rewritten as new
+# lines 20-25 (no pairs: dv.auto gives split).
+V_OLD = """\
+#include <stdio.h>
+
+int sum(int a, int b)
+{
+    int s = a + b;
+    int d = a - b;
+    int p = a * b;
+    return 0;
+}
+
+/* gone */
+static void gone(void)
+{
+}
+
+int keep(void)
+{
+    return 1;
+}
+
+int rewrite(int n)
+{
+    if (n > 0)
+        return n;
+    while (n < 10)
+        n++;
+    return -n;
+}
+"""
+V_NEW = """\
+#include <stdio.h>
+
+int sum(int a, int b)
+{
+    int sum = a + b;
+    int diff = a - b;
+    int prod = a * b;
+    return 0;
+}
+
+int keep(void)
+{
+    puts("keep");
+    puts("more");
+    return 1;
+}
+
+int rewrite(int n)
+{
+    for (int i = 0; i < n; i++)
+        printf("%d\\n", i);
+    switch (n) { case 1: break; }
+    do { n--; } while (n);
+    assert(n == 0);
+    exit(n);
+}
+"""
+# t.c: a changed line with a tab, and a long one
+T_OLD = "int f(void)\n{\n\treturn 1;\n\tlog(" + "1, " * 40 + "0);\n}\n"
+T_NEW = "int f(void)\n{\n\treturn 2;\n\tlog(" + "2, " * 40 + "0);\n}\n"
 
 
 @pytest.fixture(scope="session")
@@ -102,6 +166,8 @@ def repo(tmp_path_factory):
     subprocess.run(git + ["init", "-q"], check=True)
     (root / "a.c").write_text(A_OLD)
     (root / "m.lua").write_text(M_OLD)
+    (root / "v.c").write_text(V_OLD)
+    (root / "t.c").write_text(T_OLD)
     (root / "olddir").mkdir()
     (root / "olddir" / "x.txt").write_text("x\n")
     subprocess.run(git + ["add", "."], check=True)
@@ -109,6 +175,8 @@ def repo(tmp_path_factory):
     subprocess.run(git + ["tag", "base"], check=True)
     (root / "a.c").write_text(A_NEW)
     (root / "m.lua").write_text(M_NEW)
+    (root / "v.c").write_text(V_NEW)
+    (root / "t.c").write_text(T_NEW)
     (root / "new.c").write_text(NEW_C)
     subprocess.run(git + ["add", "-A", "."], check=True)
     subprocess.run(git + ["commit", "-qm", "new"], check=True)
@@ -687,3 +755,360 @@ def test_the_rpc_calls_of_a_command_share_one_budget(repo, monkeypatch, capsys):
     nvtour_cli.run_remote(args, str(repo.root), {})
     assert calls == [("edit", 2.0)]  # no question first: the whole budget
     assert capsys.readouterr().out == "edited\nedited\n"
+
+
+# ---------------------------------------------------------------------------
+# Drawing (v.c: a changed block of 3 pairs, a deletion, an addition, a rewrite)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def gutter(nv):
+    """Line numbers and a sign column of 2 cells (the gutter of the old lines has both)."""
+    nv.command("set number signcolumn=yes")
+    yield
+    nv.command("set nonumber signcolumn=auto statuscolumn=")
+    nv.exec_lua("vim.g.nvtour_diff_bg = nil; vim.g.nvtour_note_style = nil")
+
+
+@pytest.fixture()
+def wide(nv):
+    """The side view (the card needs room); the inline view and 80 columns again at the end."""
+    nv.command("set columns=200")
+    nv.command("let g:nvtour_view = 'side'")
+    nv.exec_lua("_G.nvtour.state.view = nil")
+    yield
+    nv.command("let g:nvtour_view = 'inline'")
+    nv.exec_lua("_G.nvtour.state.view = nil; _G.nvtour.dispatch('clear', {})")
+    nv.command("set columns=80")
+
+
+def dmarks(nv, suffix="/v.c"):
+    return [m[3] | {"row": m[1], "col": m[2]} for m in ns_marks(nv, "nvtour_steps", find_buf(nv, suffix).handle)]
+
+
+def vtext(line):
+    return "".join(c[0] for c in line)
+
+
+def above(nv, suffix="/v.c"):
+    """Row -> the virtual lines above it (one extmark per row)."""
+    out = {}
+    for d in dmarks(nv, suffix):
+        if d.get("virt_lines_above"):
+            assert d["row"] not in out
+            out[d["row"]] = d["virt_lines"]
+    return out
+
+
+def old_rows(lines):
+    """The virtual lines of old code (a "-" in the gutter), as text without the blanks at the end."""
+    return [vtext(line).rstrip() for line in lines if ["-", "NvtourDiffSignDelete"] in line]
+
+
+def signs(nv):
+    """Row -> (sign, group) of the rows with a sign."""
+    return {d["row"]: (d["sign_text"], d["sign_hl_group"]) for d in dmarks(nv) if d.get("sign_text")}
+
+
+def tints(nv):
+    return sorted(d["row"] for d in dmarks(nv) if d.get("line_hl_group") == "NvtourDiffAdd")
+
+
+def spans(nv, group):
+    return sorted((d["row"], d["col"], d["end_col"]) for d in dmarks(nv) if d.get("hl_group") == group)
+
+
+def width_of(nv, line):
+    return sum(nv.call("strdisplaywidth", c[0]) for c in line)
+
+
+SUM_OLD = ["-▎  5     int s = a + b;", "-▎  6     int d = a - b;", "-▎  7     int p = a * b;"]
+CHANGE = {r: ("~▎", "NvtourDiffSignChange") for r in (4, 5, 6)}
+
+
+def test_the_inline_view_of_a_change(dcli, nv, gutter):
+    ok(dcli("start", "Inline"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base", "--note", "Sum."))
+    vl = above(nv)
+    # the note above l1; the old lines of the block above its first new line
+    assert sorted(vl) == [2, 4] and old_rows(vl[2]) == [] and old_rows(vl[4]) == SUM_OLD
+    win = nv.call("getwininfo", nv.current.window.handle)[0]
+    assert all(width_of(nv, line) == win["width"] for line in vl[4])  # the tint goes to the right edge
+    line = vl[4][0]
+    assert line[:5] == [["-", "NvtourDiffSignDelete"], ["▎", "NvtourSignInfo"], ["  ", "NvtourNoteBorder"],
+                        ["5", "NvtourDiffOldNr"], [" ", "NvtourNoteBorder"]]
+    code = line[5:-1]
+    assert all(isinstance(g, list) and len(g) == 2 for _, g in code)  # a tint and a syntax group
+    groups = {t: g for t, g in code}
+    assert groups["s"][0] == "NvtourDiffDeleteText" and groups["int"][0] == "NvtourDiffDelete"
+    if nv.exec_lua("return vim.treesitter.query.get('c', 'highlights') ~= nil"):
+        assert groups["int"][1].startswith("@type") and groups["s"][1].startswith("@variable")
+    assert line[-1][1] == "NvtourDiffDelete" and line[-1][0].strip() == ""  # the padding
+    # the new lines: the tint, the changed words, "~" before the bar
+    assert signs(nv) == {2: (" ▎", "NvtourSignInfo"), 3: (" ▎", "NvtourSignInfo"), **CHANGE,
+                         7: (" ▎", "NvtourSignInfo"), 8: (" ▎", "NvtourSignInfo")}
+    assert tints(nv) == [4, 5, 6]
+    assert spans(nv, "NvtourDiffAddText") == [(4, 8, 11), (5, 8, 12), (6, 8, 12)]
+    assert all(d["priority"] == 130 for d in dmarks(nv) if d.get("hl_group") == "NvtourDiffAddText")
+
+
+def test_a_block_at_l1_comes_after_the_note(dcli, nv, gutter):
+    ok(dcli("start", "At l1"))
+    for style in ("frame", "band"):
+        nv.command(f"let g:nvtour_note_style = '{style}'")
+        ok(dcli("step", "v.c:5-9", "--diff", "base", "--note", "Sum."))
+        vl = above(nv)
+        assert sorted(vl) == [4]  # one extmark: the note, then the old lines
+        texts = [vtext(line) for line in vl[4]]
+        note = next(i for i, t in enumerate(texts) if "Sum." in t)
+        assert old_rows(vl[4]) == SUM_OLD and all("-▎" not in t for t in texts[: note + 1])
+        assert [t.rstrip() for t in texts[-3:]] == SUM_OLD
+        if style == "frame":
+            assert "╰" in texts[-4]  # the frame ends before the old lines
+        else:
+            assert all("NvtourNoteBg" not in str(line) for line in vl[4][-3:])  # old lines are not in the band
+        ok(dcli("remove", "1"))
+
+
+def test_a_block_at_l1_comes_after_the_rule_in_the_side_view(dcli, nv, gutter, wide):
+    ok(dcli("start", "Side"))
+    ok(dcli("step", "v.c:5-9", "--diff", "base", "--note", "Sum."))
+    vl = above(nv)
+    texts = [vtext(line).rstrip() for line in vl[4]]
+    assert "── 1 • Sum. ──" in texts[0]
+    # no bar in the side view: "-" and a blank
+    assert texts[1:] == [t.replace("-▎", "- ") for t in SUM_OLD]
+    assert signs(nv) == {4: ("~ ", "NvtourDiffSignChange"), 5: ("~ ", "NvtourDiffSignChange"),
+                         6: ("~ ", "NvtourDiffSignChange")}
+    ok(dcli("remove", "1"))
+    ok(dcli("step", "v.c:5-9", "--diff", "base"))
+    nv.exec_lua("_G.nvtour.dispatch('range_style', { style = 'bracket' })")
+    try:
+        vl = above(nv)  # no rule: the old lines alone
+        assert [vtext(line).rstrip() for line in vl[4]] == [t.replace("-▎", "- ") for t in SUM_OLD]
+        assert signs(nv)[4] == ("~┌", "NvtourDiffSignChange") and signs(nv)[7] == (" │", "NvtourSignInfo")
+    finally:
+        nv.exec_lua("_G.nvtour.state.range_style = nil")
+
+
+def test_a_deletion_a_cut_block_and_an_addition(dcli, nv, gutter):
+    ok(dcli("start", "Shapes"))
+    ok(dcli("step", "v.c:10-11", "--diff", "base", "--note", "Gone."))
+    vl = above(nv)
+    assert sorted(vl) == [9, 10]  # the note above l1, the deleted lines above the line after them
+    assert old_rows(vl[10]) == ["-▎ 11 /* gone */", "-▎ 12 static void gone(void)", "-▎ 13 {", "-▎ 14 }", "-▎ 15"]
+    assert signs(nv) == {9: (" ▎", "NvtourSignInfo"), 10: (" ▎", "NvtourSignInfo")} and tints(nv) == []
+    # a block that l1 cuts: all its old lines, after the note
+    r = dcli("step", "v.c:6-9", "--diff", "base", "--note", "Cut.", "--jump")
+    assert warnings(r) == ["warning: step 2: the range cuts the change at lines 5-7; use v.c:5-9"]
+    vl = above(nv)
+    assert sorted(vl) == [5, 9] and old_rows(vl[5]) == SUM_OLD  # step 1 keeps its one-line note at 9
+    assert {r: s for r, s in signs(nv).items() if s[0] != " ▎"} == {5: CHANGE[5], 6: CHANGE[6]}
+    # an addition: no old lines; "+" and the tint, no words
+    ok(dcli("step", "v.c:11-16", "--diff", "base", "--jump"))
+    assert all(old_rows(lines) == [] for lines in above(nv).values())
+    assert {r: s for r, s in signs(nv).items() if s[0] != " ▎"} == {12: ("+▎", "NvtourDiffSignAdd"), 13: ("+▎", "NvtourDiffSignAdd")}
+    assert tints(nv) == [12, 13] and spans(nv, "NvtourDiffAddText") == []
+
+
+def test_without_the_tint(dcli, nv, gutter):
+    nv.command("let g:nvtour_diff_bg = v:false")
+    ok(dcli("start", "No tint"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base"))
+    vl = above(nv)
+    assert old_rows(vl[4]) == SUM_OLD and tints(nv) == []
+    line = vl[4][0]
+    assert width_of(nv, line) == 6 + len("    int s = a + b;")  # no padding
+    assert not any("NvtourDiffDelete" in (g if isinstance(g, list) else [g]) for _, g in line)
+    assert {t: g for t, g in line}["s"][0] == "NvtourDiffDeleteText"  # the words keep their tint
+    assert signs(nv)[4] == CHANGE[4] and spans(nv, "NvtourDiffAddText")[0] == (4, 8, 11)
+
+
+def drawn(nv):
+    """The marks of the steps of v.c without their ids, to compare two drawings."""
+    return sorted(json.dumps(d, sort_keys=True) for d in dmarks(nv))
+
+
+def test_the_flip_and_the_split_view(dcli, nv, gutter):
+    ok(dcli("start", "Views"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base", "--note", "Sum."))
+    inline = drawn(nv)
+    ok(dcli("edit", "1", "--diff-view", "split"))
+    assert drawn(nv) == inline  # split is drawn as inline for now
+    ok(dcli("edit", "1", "--diff-view", "flip"))
+    vl = above(nv)
+    assert sorted(vl) == [2] and old_rows(vl[2]) == []  # only the note: no old lines
+    assert {r: s for r, s in signs(nv).items() if s[0] != " ▎"} == CHANGE
+    assert tints(nv) == [4, 5, 6] and spans(nv, "NvtourDiffAddText") == [(4, 8, 11), (5, 8, 12), (6, 8, 12)]
+
+
+def test_scroll_shows_the_old_lines(dcli, nv, gutter):
+    ok(dcli("start", "Scroll"))
+    ok(dcli("step", "v.c:10-11", "--diff", "base", "--note", "Gone."))
+    win = nv.current.window.handle
+    height = nv.call("getwininfo", win)[0]["height"]
+    block = nv.api.win_text_height(win, {"start_row": 9, "end_row": 10})["all"]
+    assert block == 3 + 2 + 5  # the frame of the note, the range, the 5 old lines
+    view = nv.call("winsaveview")
+    assert (view["topline"], view["topfill"]) == (10 - (height - block) // 2, 0)  # centred
+
+
+def test_an_edit_in_the_range_draws_the_new_diff(dcli, nv, gutter):
+    ok(dcli("start", "Edit"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base"))
+    buf = find_buf(nv, "/v.c")
+    nv.api.buf_set_lines(buf.handle, 5, 6, False, ["    int d = a - b;"])  # line 6 as it was
+    time.sleep(0.45)
+    vl = above(nv)
+    assert {r: old_rows(lines) for r, lines in vl.items()} == {4: [SUM_OLD[0]], 6: [SUM_OLD[2]]}
+    assert {r: s for r, s in signs(nv).items() if s[0] != " ▎"} == {4: CHANGE[4], 6: CHANGE[6]}
+
+
+def groups_of(chunk):
+    return chunk[1] if isinstance(chunk[1], list) else [chunk[1]]
+
+
+def test_old_parts_and_expect_on_old_lines(dcli, nv, gutter):
+    ok(dcli("start", "Old parts"))
+    ok(dcli("step", "v.c:10-11", "--diff", "base", "--note", "[gone](a) and [keep](b)", "--part", "old:12",
+            "--part-text", "gone", "--part", "old:16", "--expect", "void"))
+    vl = above(nv)[10]
+    rows = old_rows(vl)
+    assert rows[1] == "-▎ 12 static void gone(void)  (a)"  # the tag at the end of the old line
+    assert width_of(nv, vl[1]) == nv.call("getwininfo", nv.current.window.handle)[0]["width"]  # padding after it
+    line = vl[1]
+    gone = [c for c in line if c[0] == "gone"]
+    assert len(gone) == 1 and "NvtourPartText" in groups_of(gone[0])
+    assert not any("NvtourPartText" in groups_of(c) for c in vl[0])  # "/* gone */" is not in the part
+    assert any(c[0] == "void" and "NvtourMarkInfo" in groups_of(c) for c in line)  # --expect on the old side
+    assert any(c[0] == "a" and groups_of(c)[-1] == "NvtourPartRef" for c in line)
+    # the part on an unchanged old line (16) is on its new line (11)
+    eol = {d["row"]: vtext(d["virt_text"]) for d in dmarks(nv) if d.get("virt_text_pos") == "eol"}
+    assert eol == {9: "  ← 1", 10: "  (b)"}
+    # a focus on part a: the rest of the old lines and the real lines are dim; on line 12 all but "gone"
+    nv.exec_lua("_G.nvtour.dispatch('part', { k = 1 })")
+    vl = above(nv)[10]
+    dim = [[c[0] for c in line if "NvtourDim" in groups_of(c)] for line in vl]
+    assert dim[0] == ["/* gone */"] and dim[2:4] == [["{"], ["}"]]
+    assert "".join(dim[1]) == "static void (void)"
+    assert spans(nv, "NvtourDim") == [(10, 0, 14)]  # line 10 is empty
+    nv.exec_lua("_G.nvtour.dispatch('part', { k = 2 })")
+    dim = [[c[0] for c in line if "NvtourDim" in groups_of(c)] for line in above(nv)[10]]
+    assert "".join(dim[1]) == "static void gone(void)" and spans(nv, "NvtourDim") == []
+
+
+def test_a_click_on_an_old_part_goes_to_its_block(dcli, nv, gutter, wide):
+    ok(dcli("start", "Jump"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base", "--note", "Lead.\n[the old d](a).", "--part", "old:6",
+            "--part-text", "d"))
+    win, lines = nv.exec_lua("local c = _G.nvtour.state.card; return { c.win, vim.api.nvim_buf_get_lines(c.buf, 0, -1, false) }")
+    nv.api.set_current_win(win)
+    nv.api.win_set_cursor(win, [lines.index("[the old d](a).") + 1, 1])
+    nv.feedkeys(nv.replace_termcodes("<LeftRelease>", True, False, True), "x", False)
+    # the anchor row of its block (line 5), below the old lines; the first character of the line
+    assert nv.current.buffer.name.endswith("/v.c") and nv.current.window.cursor == (5, 4)
+
+
+def test_the_other_steps(dcli, nv, gutter):
+    ok(dcli("start", "Others"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base", "--note", "Sum."))
+    ok(dcli("step", "v.c:18-26", "--diff", "base", "--jump"))
+    below = next(d for d in dmarks(nv) if d["row"] == 8 and d.get("virt_lines") and not d.get("virt_lines_above"))
+    assert [vtext(content(line)) for line in below["virt_lines"]] == ["diff @base: +0 −0 ~3"]
+    assert not any(d.get("line_hl_group") or d.get("hl_group") == "NvtourDiffAddText" for d in dmarks(nv) if d["row"] < 9)
+    assert all(old_rows(lines) == [] for r, lines in above(nv).items() if r < 9)
+    # the rewrite: auto gives split, drawn as inline for now
+    s = status(dcli)["steps"][1]["diff"]
+    assert (s["view"], s["view_from"], s["deleted"], s["added"]) == ("split", "auto", 5, 6)
+    assert len(old_rows(above(nv)[19])) == 5
+    # the side view: the other step has its line numbers only
+    nv.exec_lua("_G.nvtour.dispatch('view', { mode = 'side' })")
+    try:
+        assert not any(d["row"] < 9 and (d.get("virt_lines") or d.get("sign_text")) for d in dmarks(nv))
+    finally:
+        nv.exec_lua("_G.nvtour.dispatch('view', { mode = 'inline' }); _G.nvtour.state.view = nil")
+
+
+def test_peek_of_a_diff_step(dcli, nv, gutter):
+    ok(dcli("start", "Peek"))
+    ok(dcli("step", "v.c:3-11", "--diff", "base", "--note", "Two blocks."))
+    ok(dcli("step", "v.c:18", "--jump"))
+    nv.exec_lua("_G.nvtour.dispatch('peek', { n = 1 })")
+    buf = nv.exec_lua("return _G.nvtour.state.peek.buf")
+    lines = nv.api.buf_get_lines(buf, 0, -1, False)
+    at = next(i for i, t in enumerate(lines) if " diff @base +0 −5 ~3 " in t)
+    body = [t.strip("│ ").rstrip() for t in lines[at + 1 :]]
+    # no common indentation to take away here: the deleted lines start in column 1
+    assert body[:10] == ["-     int s = a + b;", "-     int d = a - b;", "-     int p = a * b;", "+     int sum = a + b;",
+                         "+     int diff = a - b;", "+     int prod = a * b;", "⋯", "- /* gone */", "- static void gone(void)", "- {"]
+    # one extmark per group of a list: the tint and the syntax colour of each chunk
+    ns = nv.api.create_namespace("nvtour_peek")
+    row = at + 4  # "+ int sum = a + b;"
+    marks = [m[3] | {"col": m[2]} for m in nv.api.buf_get_extmarks(buf, ns, [row, 0], [row, -1], {"details": True})]
+    col = len(lines[row][: lines[row].index("sum")].encode())  # a byte column
+    on = sorted((m["priority"], m["hl_group"]) for m in marks if m["col"] == col)
+    assert on[0] == (150, "NvtourDiffAddText") and len(on) == 2 and on[1][0] == 151
+    assert any(m["hl_group"] == "NvtourDiffSignAdd" for m in marks)
+    nv.exec_lua("_G.nvtour.dispatch('peek', { n = 1 })")  # closes it
+
+
+def test_card_winbar_and_panel(dcli, nv, repo, wide):
+    ok(dcli("start", "Card"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base", "--note", "Sum."))
+    ok(dcli("step", "v.c:18"))
+    lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
+    at = lines.index(f"diff against base · {repo.base[:12]} · +0 −0 ~3")
+    assert lines[at + 1] == "view inline (auto)"
+    assert lines[at - 1] == f"repo {repo.root.name}"  # after the version lines
+    assert " Δ base" in nv.exec_lua("return _G.nvtour.winbar()")
+    panel = nv.api.buf_get_lines(find_buf(nv, "nvtour://panel").handle, 0, -1, False)
+    assert "▶ 1. • 3-9 Δ  Sum." in panel and "  2. • 18" in panel
+    ns = nv.api.create_namespace("nvtour_panel")
+    row = panel.index("▶ 1. • 3-9 Δ  Sum.")
+    hls = [(m[2], m[3]["end_col"], m[3]["hl_group"]) for m in nv.api.buf_get_extmarks(
+        find_buf(nv, "nvtour://panel").handle, ns, [row, 0], [row, -1], {"details": True}) if m[3].get("hl_group")]
+    assert (len("▶ 1. • 3-9".encode()), len("▶ 1. • 3-9 Δ".encode()), "NvtourVia") in hls
+    ok(dcli("step", "new.c:1-4", "--diff", "base", "--jump"))
+    lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
+    assert f"diff against base · {repo.base[:12]} · new file" in lines and "view inline (auto)" in lines
+    ok(dcli("goto", "2"))
+    assert "Δ" not in nv.exec_lua("return _G.nvtour.winbar()")
+
+
+def test_the_gutter_tabs_and_long_old_lines(dcli, nv, gutter):
+    ok(dcli("start", "Gutter"))
+    ok(dcli("step", "t.c:3-4", "--diff", "base"))
+
+    def rows():
+        lines = above(nv, "/t.c")[2]
+        return [vtext(line) for line in lines], lines
+
+    texts, lines = rows()
+    assert texts[0].rstrip() == "-▎  3         return 1;"  # the tab is 8 cells, as in the buffer
+    width = nv.call("getwininfo", nv.current.window.handle)[0]["width"]
+    assert texts[1].endswith("…") and width_of(nv, lines[1]) == width  # cut at the edge of the window
+    nv.command("set signcolumn=no")
+    ok(dcli("goto", "1"))
+    assert rows()[0][0].rstrip() == "- 3         return 1;"  # no bar: "-" in the first cell
+    nv.command("set signcolumn=yes statuscolumn=%l")
+    ok(dcli("goto", "1"))
+    texts, lines = rows()
+    assert texts[0].startswith("-") and "return 1;" in texts[0]
+    nv.command("set signcolumn=number statuscolumn=")
+    ok(dcli("goto", "1"))
+    assert rows()[0][0].startswith("-") and status(dcli)["current"] == 1
+
+
+def test_the_highlight_groups(nv, lua):
+    def hl(name):
+        return nv.api.get_hl(0, {"name": name, "link": False})
+
+    for name in ("NvtourDiffAdd", "NvtourDiffAddText", "NvtourDiffDelete", "NvtourDiffDeleteText"):
+        assert "bg" in hl(name) and "fg" not in hl(name), name
+    for name in ("NvtourDiffOldNr", "NvtourDiffFiller"):
+        assert "fg" in hl(name)
+    for name, accent in (("NvtourDiffSignAdd", "Added"), ("NvtourDiffSignDelete", "Removed"),
+                         ("NvtourDiffSignChange", "Changed")):
+        if "fg" in hl(accent):
+            assert hl(name)["fg"] == hl(accent)["fg"]

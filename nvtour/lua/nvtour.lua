@@ -182,6 +182,19 @@ local function define_highlights(force)
   set("NvtourPanelProgress", { link = "Comment" })
   set("NvtourLost", { link = "DiagnosticError" }) -- the "✗ lost" of a step whose lines are gone
   set("NvtourUserMark", { link = "DiagnosticHint" }) -- the "◆" sign of a mark of the user
+  -- Diff steps: the accents of Added, Removed and Changed (nvim 0.10), else of Diagnostic*, as tints.
+  local added = hl_attr("Added", "fg") or hl_attr("DiagnosticOk", "fg") or 0xb8bb26
+  local removed = hl_attr("Removed", "fg") or hl_attr("DiagnosticError", "fg") or 0xfb4934
+  local changed = hl_attr("Changed", "fg") or hl_attr("DiagnosticWarn", "fg") or 0xfabd2f
+  set("NvtourDiffAdd", { bg = blend(added, bg, 0.12) }) -- the new lines of a change
+  set("NvtourDiffAddText", { bg = blend(added, bg, 0.30) }) -- the changed words in them
+  set("NvtourDiffDelete", { bg = blend(removed, bg, 0.12) }) -- the old lines
+  set("NvtourDiffDeleteText", { bg = blend(removed, bg, 0.30) })
+  set("NvtourDiffSignAdd", { fg = added, bold = true })
+  set("NvtourDiffSignDelete", { fg = removed, bold = true })
+  set("NvtourDiffSignChange", { fg = changed, bold = true })
+  set("NvtourDiffOldNr", { fg = blend(removed, fg, 0.5) }) -- the numbers of the old lines
+  set("NvtourDiffFiller", { fg = blend(fg, bg, 0.2) })
   -- Lets init.lua re-apply overrides after a reload or colorscheme change:
   --   vim.api.nvim_create_autocmd("User", { pattern = "NvtourHighlights", callback = function() ... end })
   pcall(api.nvim_exec_autocmds, "User", { pattern = "NvtourHighlights", modeline = false })
@@ -459,6 +472,7 @@ local dv = {
   AUTO = { old = 8, ratio = 0.6, side = 5, paired = 0.5 },
   WORDS = 0.6, -- a pair of lines with more changed non-blank bytes than this gets no word spans
   VIEWS = { inline = true, split = true, flip = true },
+  hl_cache = {}, -- [base key] = the syntax chunks of the old lines (see dv.syntax)
 }
 
 -- The parts of a step (see "Parts"): the places in its range that its note links to. Part i has the
@@ -651,6 +665,20 @@ end
 --- The letter of part `i`: "a", "b", ...
 function part.letter(i)
   return string.char(96 + i)
+end
+
+--- Add the letter of part `i` to the tag `tags[key]` (made when there is none): "  (a)", one tag for
+--- all parts that start there, "  (a, b)"; the focused letters (in the set `set`) are bright.
+function part.add_tag(tags, key, i, set)
+  local tag = tags[key]
+  if tag then
+    tag[#tag] = { ", ", "NvtourPartRef" } -- the ")" of the tag goes after this letter
+  else
+    tag = { { "  (", "NvtourPartRef" } }
+    tags[key] = tag
+  end
+  tag[#tag + 1] = { part.letter(i), (set and set[i]) and "NvtourPartRefOn" or "NvtourPartRef" }
+  tag[#tag + 1] = { ")", "NvtourPartRef" }
 end
 
 --- The lines (l1, l2) of part `p` of `step`, in the range of the step. A part on the old side of a
@@ -1937,9 +1965,13 @@ local function render_panel()
   local lines = { "# " .. ((S.tour.title ~= "" and S.tour.title) or "Walkthrough"), "" }
   local map, hls = {}, {} -- hls: { line, start byte, end byte (-1 = eol), group }
   local cur_line
+  -- The range of a diff step has a muted " Δ" after it.
+  local function range_of(s)
+    return fmt_range(s) .. (s.diff and " Δ" or "")
+  end
   local rw = 0
   for _, s in ipairs(steps) do
-    rw = math.max(rw, #fmt_range(s))
+    rw = math.max(rw, vim.fn.strdisplaywidth(range_of(s)))
   end
   -- Steps keep the tour order; a file name line starts each run of steps in the same file (for a
   -- step at a git ref: the same file at the same commit, "path @ref").
@@ -1986,8 +2018,9 @@ local function render_panel()
     prev, prev_doc = s, s
     local mark = (s.n == S.tour.current) and "▶ " or "  "
     local head = ("%d. %s"):format(s.n, ROLE_MARK[s.role] or "•")
-    local range = fmt_range(s)
+    local range = range_of(s)
     local line = mark .. head .. " " .. range
+    local delta_at = s.diff and (#line - #" Δ") or nil
     local lost_at
     if s.lost then
       lost_at = #line
@@ -1995,7 +2028,7 @@ local function render_panel()
     end
     local title = step_title(s)
     if title ~= "" then
-      line = line .. (" "):rep(s.lost and 2 or (rw - #range + 2)) .. title
+      line = line .. (" "):rep(s.lost and 2 or (rw - vim.fn.strdisplaywidth(range) + 2)) .. title
     end
     local link_at
     if s.sheet then
@@ -2007,6 +2040,9 @@ local function render_panel()
     hls[#hls + 1] = { #lines, #mark, #mark + #head, "NvtourSign" .. cap(s.role) }
     if lost_at then
       hls[#hls + 1] = { #lines, lost_at, lost_at + #" ✗ lost", "NvtourLost" }
+    end
+    if delta_at then
+      hls[#hls + 1] = { #lines, delta_at, delta_at + #" Δ", "NvtourVia" }
     end
     if link_at then
       hls[#hls + 1] = { #lines, link_at, -1, "NvtourVia" }
@@ -2369,10 +2405,15 @@ end
 
 --- Cut `chunks` to `width` display cells; a cut line ends with "…". Returns the chunks and their width.
 local function clip_chunks(chunks, width)
+  local total = 0
+  for _, c in ipairs(chunks) do
+    total = total + vim.fn.strdisplaywidth(c[1])
+  end
   local out, w = {}, 0
   for _, c in ipairs(chunks) do
     local cw = vim.fn.strdisplaywidth(c[1])
-    if w + cw > width then
+    -- A cut line keeps a cell for the "…": also when the cut is between two chunks.
+    if total > width and w + cw > width - 1 then
       local room, text = width - w - 1, ""
       for i = 0, vim.fn.strchars(c[1]) - 1 do
         local ch = vim.fn.strcharpart(c[1], i, 1)
@@ -2632,10 +2673,11 @@ end
 local peek = {}
 
 --- The rows of the frame around `lines` (chunk lists): "╭ suggested ───╮", "│ code │", "╰───╯", `inner`
---- cells wide, in the border group `B`. `kind` is "suggest" (with the title) or "block" (without).
-function peek.box(lines, B, role, kind, inner)
+--- cells wide, in the border group `B`. `kind` is "suggest" (with the title) or "block" (without);
+--- `title` replaces the title.
+function peek.box(lines, B, role, kind, inner, title)
   -- The suggestion has a title in its top border: "╭ suggested ───╮".
-  local title = kind == "suggest" and " suggested " or ""
+  title = title or (kind == "suggest" and " suggested " or "")
   local out = {
     {
       { "╭", B },
@@ -2722,6 +2764,412 @@ local function band(lines, win, role, current)
   return opts
 end
 
+---------------------------------------------------------------------------
+-- Diff steps: drawing (the model is in "Diff steps" above)
+---------------------------------------------------------------------------
+
+-- Only the current step shows its diff. The new lines of a change get a tint, the changed words
+-- and a sign ("~" a line of a pair, "+" an added line) in the first cell of the sign; in the inline
+-- view the old lines of each block are virtual lines above its anchor row. Other steps get one
+-- collapsed line in the inline view.
+
+--- How a view is drawn: split is drawn as inline for now.
+function dv.draw_mode(view)
+  return view == "flip" and "flip" or "inline"
+end
+
+--- False when vim.g.nvtour_diff_bg is false: no tint on the lines (the words and signs stay).
+function dv.bg()
+  return vim.g.nvtour_diff_bg ~= false
+end
+
+--- "+A −D ~C" of the diff `info`.
+function dv.stats_text(info)
+  local st = info.stats
+  return ("+%d −%d ~%d"):format(st.added, st.deleted, st.changed)
+end
+
+--- How `step` shows its diff now, or nil (no diff, or no lines): { info, view, mode, hunks, old, new,
+--- blocks, sign, virt }. A block is a run of adjacent items: its old lines a1-a2, its new lines b1-b2
+--- and those in the range n1-n2, its anchor row (the first new line in the range; a pure deletion:
+--- the line after it) and its pairs by old line (pa) and by new line (pb). sign: [new line] = "~" or
+--- "+"; virt: [old line] = its block, for the old lines that are virtual lines (inline only).
+function dv.layout(step)
+  local info = dv.info(step)
+  if not info then
+    return nil
+  end
+  local view = dv.view(step, info)
+  local hunks, new = dv.buf_hunks(step.buf, step.diff)
+  local L = { info = info, view = view, mode = dv.draw_mode(view), hunks = hunks, old = dv.old_lines(step.diff), new = new,
+    blocks = {}, sign = {}, virt = {} }
+  local last
+  for _, it in ipairs(info.items) do
+    local blk = L.blocks[#L.blocks]
+    if not (last and last.old[2] + 1 == it.old[1] and last.new[2] + 1 == it.new[1]) then
+      blk = { a1 = it.old[1], b1 = it.new[1], pa = {}, pb = {} }
+      L.blocks[#L.blocks + 1] = blk
+    end
+    blk.a2, blk.b2 = it.old[2], it.new[2]
+    for _, p in ipairs(it.pairs) do
+      blk.pa[p.a], blk.pb[p.b] = p, p
+    end
+    last = it
+  end
+  for _, blk in ipairs(L.blocks) do
+    blk.n1, blk.n2 = math.max(blk.b1, step.l1), math.min(blk.b2, step.l2)
+    blk.anchor = blk.n1 <= blk.n2 and blk.n1 or blk.b1
+    for b = blk.n1, blk.n2 do
+      L.sign[b] = blk.pb[b] and "~" or "+"
+    end
+    if L.mode == "inline" then
+      for a = blk.a1, blk.a2 do
+        L.virt[a] = blk
+      end
+    end
+  end
+  return L
+end
+
+--- Put the diff marks of new line `l` on `opts`, the extmark of the line (see render_step): the mark
+--- in the first cell of the sign (the second cell stays: the bar or the bracket) and the tint. A sign
+--- has one highlight group: the mark takes it, so the bar has the colour of the mark on these lines.
+function dv.line_opts(L, l, opts)
+  local mark = L.sign[l]
+  if not mark then
+    return
+  end
+  opts.sign_text = mark .. (opts.sign_text and vim.fn.strcharpart(opts.sign_text, 1, 1) or " ")
+  opts.sign_hl_group = mark == "~" and "NvtourDiffSignChange" or "NvtourDiffSignAdd"
+  if dv.bg() then
+    opts.line_hl_group = "NvtourDiffAdd"
+  end
+end
+
+--- The syntax chunks of the old lines of `step` (code_chunks), made once on the whole old file, so
+--- a line out of its context (in a comment, a string) has its colours.
+function dv.syntax(step)
+  local key = step.diff.key
+  if not dv.hl_cache[key] then
+    dv.hl_cache[key] = code_chunks(dv.old_lines(step.diff), step.buf)
+  end
+  return dv.hl_cache[key]
+end
+
+--- The byte spans { s, e } (0-based, e not included) of each `text` of the list `texts` in `line`.
+function dv.find(line, texts)
+  local out = {}
+  for _, text in ipairs(texts or {}) do
+    local from = 1
+    while text ~= "" do
+      local s, e = line:find(text, from, true)
+      if not s then
+        break
+      end
+      out[#out + 1] = { s - 1, e }
+      from = e + 1
+    end
+  end
+  return out
+end
+
+--- `raw` (a line of code) as chunks with tabs expanded for 'tabstop' `ts`. The group of a byte is its
+--- syntax group from `syn` (its code_chunks), with `bg` (nil: none) before it, or `word` on the spans
+--- `words`; then the group of each { group, spans } of `extra` that has the byte. One group is a
+--- string, more are a list.
+function dv.chunks(raw, syn, ts, bg, word, words, extra)
+  local at, b = {}, 0
+  for _, c in ipairs(syn or {}) do
+    for i = b, b + #c[1] - 1 do
+      at[i] = c[2]
+    end
+    b = b + #c[1]
+  end
+  local function set_of(spans)
+    local set = {}
+    for _, sp in ipairs(spans or {}) do
+      for i = sp[1], sp[2] - 1 do
+        set[i] = true
+      end
+    end
+    return set
+  end
+  local w, ex = set_of(words), {}
+  for k, e in ipairs(extra or {}) do
+    ex[k] = set_of(e[2])
+  end
+  local out, from, key, groups = {}, 0, nil, nil
+  local function flush(to)
+    if to > from then
+      local text = expand_tabs(raw:sub(1, to), ts):sub(#expand_tabs(raw:sub(1, from), ts) + 1)
+      out[#out + 1] = { text, #groups == 1 and groups[1] or groups }
+    end
+    from = to
+  end
+  for i = 0, #raw - 1 do
+    local g = {}
+    if w[i] and word or bg then
+      g[1] = w[i] and word or bg
+    end
+    g[#g + 1] = at[i] or "NvtourSuggest"
+    for k, e in ipairs(extra or {}) do
+      if ex[k][i] then
+        g[#g + 1] = e[1]
+      end
+    end
+    local k = table.concat(g, ",")
+    if k ~= key then
+      flush(i)
+      key, groups = k, g
+    end
+  end
+  flush(#raw)
+  return out
+end
+
+--- The gutter of the old line `a` in window `win` (`off` cells): its number right-aligned in the
+--- number column, "-" in the first cell of the sign of the bar and, with `bar`, the bar in the role
+--- colour. Without a known bar column ('statuscolumn', signcolumn=no or number): "-" in the first
+--- cell, and the number when it fits after it.
+function dv.gutter(win, off, a, bar, role)
+  if off <= 0 then
+    return {}
+  end
+  local wo = vim.wo[win]
+  local col = bar_col(win, off)
+  local sign = col and col - 1 or 0 -- the column of "-" (0-based)
+  local cells = {}
+  for i = 1, off do
+    cells[i] = { " ", "NvtourNoteBorder" }
+  end
+  if wo.number or wo.relativenumber then
+    local num = tostring(a)
+    local s = off - 1 - #num -- as nvim draws it: right-aligned, one blank before the code
+    if s > sign then
+      for k = 1, #num do
+        cells[s + k] = { num:sub(k, k), "NvtourDiffOldNr" }
+      end
+    end
+  end
+  cells[sign + 1] = { "-", "NvtourDiffSignDelete" }
+  if col and bar then
+    cells[col + 1] = { "▎", "NvtourSign" .. cap(role) }
+  end
+  local out = {}
+  for _, c in ipairs(cells) do
+    local prev = out[#out]
+    if prev and prev[2] == c[2] then
+      prev[1] = prev[1] .. c[1]
+    else
+      out[#out + 1] = { c[1], c[2] }
+    end
+  end
+  return out
+end
+
+--- The parts of `step` on its old virtual lines (layout `L`): { tags, texts, lit, set }, each by old
+--- line: the "(a)" tag of the parts that start there, the texts of the parts, and what a focus
+--- keeps bright (true: all of it, else a list of texts); set: the focused parts.
+function dv.vparts(step, L)
+  local out = { tags = {}, texts = {}, lit = {}, set = part.focused(step) }
+  local set, lit = out.set, out.lit
+  for i, p in ipairs(step.parts or {}) do
+    if p.old then
+      if L.virt[p.a1] then
+        part.add_tag(out.tags, p.a1, i, set)
+      end
+      for a = p.a1, p.a2 do
+        if L.virt[a] then
+          if p.text then
+            out.texts[a] = out.texts[a] or {}
+            table.insert(out.texts[a], p.text)
+          end
+          if set and set[i] then
+            if not p.text then
+              lit[a] = true
+            elseif lit[a] ~= true then
+              lit[a] = lit[a] or {}
+              table.insert(lit[a], p.text)
+            end
+          end
+        end
+      end
+    end
+  end
+  return out
+end
+
+--- The lines (l1, l2) of the old part `p` of `step` on the new side when some of its old lines are
+--- virtual lines (layout `L`): the new lines of its other old lines (unchanged lines), and true when
+--- its first line is a virtual line (its tag is there). nil when all its lines are virtual lines.
+function dv.real_lines(step, L, p)
+  local first, last
+  for a = p.a1, p.a2 do
+    if not L.virt[a] then
+      local b = dv.map(L.hunks, a, true)
+      if b >= step.l1 and b <= step.l2 then
+        first, last = first or b, b
+      end
+    end
+  end
+  if not first then
+    return nil
+  end
+  return first, math.max(first, last), L.virt[p.a1] ~= nil
+end
+
+--- The virtual line of old line `a` of block `blk`: the gutter (with a window), the code with its
+--- syntax colours on the delete tint, the changed words, the parts, the --expect marks and the focus
+--- dim, the "(a)" tag, then blank cells to the window width. `ctx`: { win, wi, bar, R, ts, vp, expects }.
+function dv.vline(step, L, blk, a, ctx)
+  local raw, bg = L.old[a] or "", dv.bg() and "NvtourDiffDelete" or nil
+  local pair, vp = blk.pa[a], ctx.vp
+  local extra = { { "NvtourPartText", dv.find(raw, vp.texts[a]) }, { "NvtourMark" .. ctx.R, dv.find(raw, ctx.expects) } }
+  if vp.set and vp.lit[a] ~= true then
+    local bright, dim, col = dv.find(raw, vp.lit[a]), {}, 0 -- as on the real lines (see render_step)
+    table.sort(bright, function(x, y)
+      return x[1] < y[1]
+    end)
+    for _, sp in ipairs(bright) do
+      if sp[1] > col then
+        dim[#dim + 1] = { col, sp[1] }
+      end
+      col = math.max(col, sp[2])
+    end
+    if #raw > col then
+      dim[#dim + 1] = { col, #raw }
+    end
+    extra[3] = { "NvtourDim", dim }
+  end
+  local chunks = dv.chunks(raw, dv.syntax(step)[a], ctx.ts, bg, "NvtourDiffDeleteText", pair and pair.words and pair.words.a, extra)
+  for _, c in ipairs(vp.tags[a] or {}) do
+    chunks[#chunks + 1] = { c[1], bg and { bg, c[2] } or c[2] }
+  end
+  if not ctx.wi then
+    return chunks -- drawn again in the window when the buffer is shown (BufWinEnter)
+  end
+  local room, w = math.max(1, ctx.wi.width - ctx.wi.textoff), nil
+  chunks, w = clip_chunks(chunks, room) -- code does not wrap: a long line is cut
+  if bg and w < room then
+    chunks[#chunks + 1] = { (" "):rep(room - w), bg }
+  end
+  return vim.list_extend(dv.gutter(ctx.win, ctx.wi.textoff, a, ctx.bar, step.role), chunks)
+end
+
+--- Draw the diff of the current `step` (layout `L`) with `add` (see render_step): the changed words of
+--- its new lines and, in the inline view, the old lines of each block above its anchor row (`bar`:
+--- with the bar of the inline view in their gutter). Returns the old lines whose anchor row is l1, or
+--- nil: they go into the extmark of the note (or of the rule of the side view), after it, so the
+--- note always comes first.
+function dv.draw(step, L, win, add, bar)
+  for _, blk in ipairs(L.blocks) do
+    for b = blk.n1, blk.n2 do
+      local p = blk.pb[b]
+      for _, sp in ipairs(p and p.words and p.words.b or {}) do
+        add(b - 1, { end_col = sp[2], hl_group = "NvtourDiffAddText", priority = 130 }, sp[1])
+      end
+    end
+  end
+  if L.mode ~= "inline" then
+    return nil
+  end
+  local wi = valid_win(win) and vim.fn.getwininfo(win)[1] or nil
+  local ctx = { win = win, wi = wi, bar = bar, R = cap(step.role), ts = vim.bo[step.buf].tabstop, vp = dv.vparts(step, L),
+    expects = part.expect_list(step.expect) }
+  local top
+  for _, blk in ipairs(L.blocks) do
+    local lines = {}
+    for a = blk.a1, blk.a2 do
+      lines[#lines + 1] = dv.vline(step, L, blk, a, ctx)
+    end
+    if #lines > 0 and blk.anchor == step.l1 then
+      top = vim.list_extend(top or {}, lines)
+    elseif #lines > 0 then
+      add(blk.anchor - 1, { virt_lines = lines, virt_lines_above = true, virt_lines_leftcol = wi ~= nil })
+    end
+  end
+  return top
+end
+
+--- The box of the peek float of a diff step, `width` cells wide: each block as its old lines ("- ")
+--- then its new lines in the range ("+ "), with syntax colours and the changed words; no context.
+--- {} for a step without a diff or without changes.
+function dv.peek(step, width)
+  local L = dv.layout(step)
+  if not L or #L.blocks == 0 then
+    return {}
+  end
+  local ts, bg = vim.bo[step.buf].tabstop, dv.bg()
+  local syn_old, syn_new = dv.syntax(step), code_chunks(L.new, step.buf)
+  local rows = {} -- { sign, chunks } (sign nil: the line between two blocks)
+  for k, blk in ipairs(L.blocks) do
+    if k > 1 then
+      rows[#rows + 1] = { nil, { { "⋯", "NvtourNoteBorder" } } }
+    end
+    for a = blk.a1, blk.a2 do
+      local p = blk.pa[a]
+      rows[#rows + 1] = { "-", dv.chunks(L.old[a] or "", syn_old[a], ts, bg and "NvtourDiffDelete" or nil, "NvtourDiffDeleteText", p and p.words and p.words.a) }
+    end
+    for b = blk.n1, blk.n2 do
+      local p = blk.pb[b]
+      rows[#rows + 1] = { "+", dv.chunks(L.new[b] or "", syn_new[b], ts, bg and "NvtourDiffAdd" or nil, "NvtourDiffAddText", p and p.words and p.words.b) }
+    end
+  end
+  -- The common indentation goes, as in the suggested code.
+  local common
+  for _, r in ipairs(rows) do
+    local text = table.concat(vim.tbl_map(function(c)
+      return c[1]
+    end, r[2]))
+    if r[1] and text:find("%S") then
+      common = math.min(common or math.huge, #text:match("^ *"))
+    end
+  end
+  local lines = {}
+  for _, r in ipairs(rows) do
+    local cut, chunks = r[1] and common or 0, {}
+    for _, c in ipairs(r[2]) do
+      local n = math.min(cut, #c[1]:match("^ *"))
+      cut = (n == #c[1]) and (cut - n) or 0
+      if #c[1] > n then
+        chunks[#chunks + 1] = { c[1]:sub(n + 1), c[2] }
+      end
+    end
+    if r[1] then
+      table.insert(chunks, 1, { r[1] .. " ", r[1] == "-" and "NvtourDiffSignDelete" or "NvtourDiffSignAdd" })
+    end
+    lines[#lines + 1] = chunks
+  end
+  local title = (" diff @%s %s "):format(step.diff.ref, dv.stats_text(L.info))
+  return peek.box(lines, "NvtourFrame" .. cap(step.role), step.role, "block", width, title)
+end
+
+--- The lines of the card about the diff of `step`:
+---   diff against base · 1a2b3c4d5e6f · +3 −2 ~1     (a new file: "· new file")
+---   view inline (auto) · <leader>wd view
+function dv.card(step)
+  local d, info = step.diff, dv.info(step)
+  local view, from = dv.view(step, info)
+  local head = { { "diff against ", "NvtourVia" }, { d.ref, "NvtourVersion" }, { " · " .. d.sha:sub(1, 12), "NvtourVia" } }
+  if d.missing then
+    head[#head + 1] = { " · new file", "NvtourVia" }
+  elseif info then
+    local st = info.stats
+    vim.list_extend(head, {
+      { " · ", "NvtourVia" }, { "+" .. st.added, "NvtourDiffSignAdd" }, { " " }, { "−" .. st.deleted, "NvtourDiffSignDelete" },
+      { " " }, { "~" .. st.changed, "NvtourDiffSignChange" },
+    })
+  end
+  local line = { { "view ", "NvtourVia" }, { view, "NvtourVersion" }, { " (" .. from .. ")", "NvtourVia" } }
+  for _, k in ipairs({ { "diff_view", "view" }, { "flip", "flip" } }) do
+    if S.keys[k[1]] then
+      line[#line + 1] = { " · ", "NvtourNoteBorder" }
+      line[#line + 1] = { S.keys[k[1]] .. " " .. k[2], "NvtourPanelProgress" }
+    end
+  end
+  return { head, line }
+end
+
 --- Draw step marks. Only the current step gets the bar, the full note and the --expect marks; the
 --- other steps keep the line numbers, the "← N label" marker and a one-line note. In the side view
 --- (see "Side view") the steps keep the line numbers only; the current step gets its range style,
@@ -2747,19 +3195,25 @@ render_step = function(step, win)
     ids[#ids + 1] = api.nvim_buf_set_extmark(buf, ns, row, col or 0, opts)
   end
   local sided = side.on()
+  local L = current and step.diff and dv.layout(step) or nil -- the diff of the current step
   for l = step.l1, step.l2 do
     local sign = (current and not sided) and BAR_SIGN or nil
     if current and sided then
       sign = side.sign(step, l)
     end
-    add(l - 1, {
+    local opts = {
       number_hl_group = "NvtourNumber" .. R,
       sign_text = sign,
       sign_hl_group = "NvtourSign" .. R,
       priority = 100,
-    })
+    }
+    if L then
+      dv.line_opts(L, l, opts)
+    end
+    add(l - 1, opts)
   end
   step.drawn_win = valid_win(win) and win or nil
+  local top = L and dv.draw(step, L, win, add, not sided) -- the old lines above l1
   -- The lines that the suggestion replaces are struck through (from the first non-blank character).
   local function strike()
     for i, line in ipairs(api.nvim_buf_get_lines(buf, step.l1 - 1, step.l2, false)) do
@@ -2802,17 +3256,14 @@ render_step = function(step, win)
     local lit = {} -- [line] = true (all of it is bright), or a list of the bright { s, e } (0-based)
     for i, p in ipairs(step.parts or {}) do
       local p1, p2 = part.lines(step, p)
-      local row = p1 - 1
-      local tag = tags[row]
-      if tag then
-        tag[#tag] = { ", ", "NvtourPartRef" } -- the ")" of the tag goes after this letter
-      else
-        tag = { { "  (", "NvtourPartRef" } }
-        tags[row] = tag
+      local virt -- an old part that starts on a virtual line has its tag there (see dv.vparts)
+      if p.old and L and next(L.virt) then
+        p1, p2, virt = dv.real_lines(step, L, p)
       end
-      tag[#tag + 1] = { part.letter(i), (set and set[i]) and "NvtourPartRefOn" or "NvtourPartRef" }
-      tag[#tag + 1] = { ")", "NvtourPartRef" }
-      for l, line in ipairs(api.nvim_buf_get_lines(buf, p1 - 1, p2, false)) do
+      if p1 and not virt then
+        part.add_tag(tags, p1 - 1, i, set)
+      end
+      for l, line in ipairs(p1 and api.nvim_buf_get_lines(buf, p1 - 1, p2, false) or {}) do
         local n = p1 + l - 1
         if set and set[i] and not p.text then
           lit[n] = true
@@ -2856,7 +3307,7 @@ render_step = function(step, win)
     return tags
   end
   if sided then
-    side.draw(step, win, add, current)
+    side.draw(step, win, add, current, top)
     if current then
       if step.suggest then
         strike()
@@ -2886,7 +3337,10 @@ render_step = function(step, win)
   if #above > 0 then
     local opts = framed and frame(above, win, step.role, current, current and "block" or "collapsed")
       or band(above, win, step.role, current)
+    vim.list_extend(opts.virt_lines, top or {}) -- the old lines above l1 come after the note
     add(step.l1 - 1, vim.tbl_extend("force", opts, { virt_lines_above = true }))
+  elseif top then
+    add(step.l1 - 1, { virt_lines = top, virt_lines_above = true, virt_lines_leftcol = valid_win(win) })
   end
   -- Below the range: the suggested code, then the "next" line. Other steps: one suggestion line.
   local below = { virt_lines = {} }
@@ -2904,6 +3358,12 @@ render_step = function(step, win)
     local n = #step.suggest
     local line = { { ("suggested: %d line%s"):format(n, n == 1 and "" or "s"), "NvtourNoteCollapsed" } }
     put(framed and frame({ line }, win, step.role, current, "collapsed") or band({ line }, win, step.role, current))
+  elseif step.diff and not current then
+    local info = dv.info(step)
+    if info then
+      local line = { { ("diff @%s: %s"):format(step.diff.ref, dv.stats_text(info)), "NvtourNoteCollapsed" } }
+      put(framed and frame({ line }, win, step.role, current, "collapsed") or band({ line }, win, step.role, current))
+    end
   end
   local nxt = current and next_lines(step, width) or {}
   if #nxt > 0 then
@@ -3008,7 +3468,8 @@ end
 
 --- Draw the current step of the side view with `add(row, opts, col)` (see render_step): the range
 --- style, then below it the suggested code. Other steps get nothing more than their line numbers.
-function side.draw(step, win, add, current)
+--- `top`: the old lines of a diff above l1 (dv.draw), after the rule.
+function side.draw(step, win, add, current, top)
   step.below = 0
   if not current then
     return
@@ -3049,6 +3510,7 @@ function side.draw(step, win, add, current)
   if step.suggest then
     vim.list_extend(below, frame(suggest_lines(step, 4), win, step.role, true, "suggest", true).virt_lines)
   end
+  vim.list_extend(above, top or {})
   if #above > 0 then
     add(step.l1 - 1, { virt_lines = above, virt_lines_above = true, virt_lines_leftcol = info ~= nil })
   end
@@ -3273,6 +3735,11 @@ function side.render()
     put(line)
   end
   spots.file = { row = file_row, col = 0, end_row = #lines - 1, end_col = #lines[#lines] }
+  if step.diff then
+    for _, line in ipairs(dv.card(step)) do
+      put(line)
+    end
+  end
   if step.sheet then
     put({ { "↔ ", "NvtourNoteBorder" }, { sheet_label(step.sheet), "NvtourVia" } })
   end
@@ -3844,6 +4311,9 @@ function M.winbar()
   end
   local pos = ("%d/%d %s"):format(n, #steps, step.role)
   local at = step.ref and (" @" .. step.ref) or (step.diagram and (" · " .. doc_path(step))) or ""
+  if step.diff then
+    at = at .. " Δ " .. step.diff.ref
+  end
   local label = (step.label and step.label ~= "") and (" · " .. step.label) or ""
   -- In a %{} item the window of the bar is the current window (g:statusline_winid is not set).
   local width = api.nvim_win_get_width(api.nvim_get_current_win())
@@ -4962,6 +5432,7 @@ local function reset(keep_panel)
   S.refs = {} -- their buffers are deleted below with the other nvtour:// buffers
   S.dv_cache = {}
   S.dv_override = setmetatable({}, { __mode = "k" })
+  dv.hl_cache = {}
   S.diagrams = {} -- the same
   S.diagram_split = nil
   S.panel.text = {}
@@ -5295,6 +5766,9 @@ function peek.lines(step, width)
   if step.note and step.note ~= "" then
     vim.list_extend(out, note_chunks(step.note, width, true))
   end
+  if step.diff then
+    vim.list_extend(out, dv.peek(step, width))
+  end
   if step.suggest and valid_buf(step.buf) then
     vim.list_extend(out, peek.box(suggest_lines(step, 4), "NvtourFrame" .. R, step.role, "suggest", width))
   end
@@ -5329,8 +5803,12 @@ function peek.open(step, win)
   for i, chunks in ipairs(lines) do
     local col = 0
     for _, c in ipairs(chunks) do
-      if type(c[2]) == "string" and #c[1] > 0 then
-        api.nvim_buf_set_extmark(buf, ns, i - 1, col, { end_col = col + #c[1], hl_group = c[2], priority = 150 })
+      -- A list of groups (the code of a diff: a tint and a syntax group) is one extmark per group,
+      -- the later ones above.
+      for k, g in ipairs(#c[1] > 0 and (type(c[2]) == "table" and c[2] or { c[2] }) or {}) do
+        if type(g) == "string" then
+          api.nvim_buf_set_extmark(buf, ns, i - 1, col, { end_col = col + #c[1], hl_group = g, priority = 149 + k })
+        end
       end
       col = col + #c[1]
     end
@@ -5585,8 +6063,14 @@ function part.jump(step, ks)
   end
   local p = step.parts[ks[1]]
   local p1 = part.lines(step, p)
+  -- An old part on a virtual line: the anchor row of its block, below its old lines.
+  local L = p.old and dv.layout(step)
+  local blk = L and L.virt[p.a1]
+  if blk then
+    p1 = blk.anchor
+  end
   local line = api.nvim_buf_get_lines(step.buf, p1 - 1, p1, false)[1] or ""
-  local col = (p.text and line:find(p.text, 1, true)) or line:find("%S") or 1
+  local col = (not blk and p.text and line:find(p.text, 1, true)) or line:find("%S") or 1
   api.nvim_set_current_win(win)
   api.nvim_win_set_cursor(win, { p1, col - 1 })
 end
