@@ -63,7 +63,7 @@ Use this when the user asks about code ("this", "here", "this chunk") but gives 
 
    - **Parts check (mandatory before every `apply`).** Read each note: when it names two or more places of its range (a list of conditions, a sequence of calls, several values, a branch and its body), give `parts` and link the words to them (see "Parts" under "Writing notes"). `expect` only underlines; it is not a replacement for parts. Leave parts out only when the note is about the whole range (one declaration, one call, one getter). Then check the order: the first part that the note links is `(a)`, the next new one `(b)`, and so on. List the parts in that order, not in the order of the code: when the note talks about a later line first, that line is part `a`.
 
-   - Keys: top level `title`, `sheet`, `panel`, `[[focus]]`, `[[diagram]]`; `[[step]]` `at` (required), `role`, `label`, `note`, `expect`, `parts`, `via`, `from`, `suggest`, `sheet`, `ref`, `chapter`, `diagram`.
+   - Keys: top level `title`, `sheet`, `panel`, `[[focus]]`, `[[diagram]]`; `[[step]]` `at` (required), `role`, `label`, `note`, `expect`, `parts`, `via`, `from`, `suggest`, `sheet`, `ref`, `diff`, `diff_view`, `chapter`, `diagram`.
    - Check the echoed `step N/T` lines of every step. Run `apply --check` first when the tour is long or uses `ref`: it changes nothing. A failure lists every bad entry at once (`step[4]: ...`, one per line): fix them all in one edit of the tour file, then run it again. Use `step`, `edit` and `remove` only for fixes and for one more step in a tour that is open.
 3. Interleave with your chat explanation: one step per point.
    - Use 3 to 8 steps. One idea per step.
@@ -155,10 +155,39 @@ Use this when the user asks about code ("this", "here", "this chunk") but gives 
 - During a tour, focus does not move the view; the folds appear when that file is shown.
 - Fold mode removes the user's own manual folds in that window. Use `--dim` if the user has manual folds or the surrounding code matters. `nvtour unfocus` undoes it.
 
+## Changes
+
+- A chunk that changes existing code gets one `diff` step: `nvtour step FILE:/text/ --diff GITREF` (`diff = "GITREF"` in a tour file). nvim shows the new code (the working tree) with the old code of `GITREF` above it: the old lines, the tinted changed lines, and the changed words marked. `GITREF` is the base of the change (the merge base of a branch, or the commit before the change). Search the text of `at` in the new file.
+- Use separate `--ref` steps (see "Old code") only when a `diff` step does not fit:
+  - code that moved to another file;
+  - a deleted file (there is no new side);
+  - a long old block (more than about 20 lines) whose behaviour needs a note of its own.
+- Pure additions (a new function, a new file) need no `diff`: use a plain step.
+- **The range holds the change.** A hunk is in the step when it has a new line in the range. A deletion is in the step only when it is between two lines of the range: a deletion directly above the first line or directly below the last line is not. To show a deleted block, take the line above it and the line below it.
+- **Note:** say what changed and why. The old lines are on the screen, so do not quote them. Link the old and the new code with parts: `old:` is a part in the old lines of the step (a text range or line numbers of the OLD file), and the letters count across both sides:
+
+  ```
+  [[step]]
+  at = "src/a.cpp:/if (expired && total > 3)/"
+  diff = "origin/master"
+  role = "fix"
+  label = "changed: also check the total"
+  parts = ["old:/if (expired)/", "/total > 3/"]
+  note = "[The old check](a) looked only at the expiry. [The new one](b) also counts the entries."
+  ```
+
+- `--expect TEXT` can be in the new range or in the old lines.
+- **View:** do not set `diff_view` (`--diff-view inline|split|flip`) by default. nvtour chooses from the shape of the change: `inline` for small changes and `split` for a rewritten block (`split` is drawn as `inline` for now). Set it only when the shape needs it, for example `flip` (the new lines with their marks, and no old lines) for a long rewrite whose old code does not matter. The user changes the view with `<leader>wd`.
+- **Warnings** (stderr; the step is added):
+  - `step N: the range cuts the change at lines 40-52; use a.cpp:40-52`: the range holds only a part of a change, and nvim shows all its old lines. Make the range the lines in the warning (`nvtour edit N a.cpp:40-52`), or give the change its own steps. Leave it only when the step is about a part of a long change.
+  - `step N: no change against REF in 10-20`: there is no change in the range. The base or the range is wrong. Check with `git diff REF -- FILE`, then fix the step (`nvtour edit N --diff BASE`, or a new range).
+  - The step line ends with `Δ REF +A −D ~C` (added, deleted and changed lines): check that it fits the note.
+- `--diff` does not go with `--diagram` or `--suggest` (exit 2), and a `--ref` on the same commit as `--diff` is exit 6. `nvtour edit N --diff ''` removes the diff.
+
 ## Old code
 
 - `nvtour step FILE:/text/ --ref GITREF` (or `ref = "GITREF"` in a tour file) shows the range as it is at a git ref, in a read-only buffer. Everything else works as on a normal step.
-- Use it for code that a change removed or moved, and for before/after: a step on the old range (`--ref origin/master`), then a step on the new range (no `--ref`).
+- Use it for code that a change removed or moved, a deleted file, and an old block that needs a note of its own. For code that changes in place, use one `diff` step (see "Changes"), not a before step and an after step.
 - With `--ref`, the text is searched in the file at that ref. Use text from the old version (`git show GITREF:PATH`, or the diff you read), not from the working tree.
 - The file does not have to exist in the working tree.
 - `nvtour edit N FILE:/text/` without `--ref` moves the step to the working tree. Add `--ref` to keep it on the old version.
