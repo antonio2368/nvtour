@@ -812,7 +812,15 @@ def signs(nv):
 
 
 def tints(nv):
-    return sorted(d["row"] for d in dmarks(nv) if d.get("line_hl_group") == "NvtourDiffAdd")
+    """The rows with the tint of a new line: a highlight of the whole line, below the words."""
+    out = []
+    for d in dmarks(nv):
+        assert d.get("line_hl_group") != "NvtourDiffAdd"  # it would hide the words
+        if d.get("hl_group") == "NvtourDiffAdd":
+            assert (d["col"], d["end_row"], d["end_col"], d["hl_eol"]) == (0, d["row"] + 1, 0, True)
+            assert d["priority"] < 130  # below NvtourDiffAddText
+            out.append(d["row"])
+    return sorted(out)
 
 
 def spans(nv, group):
@@ -910,6 +918,14 @@ def test_a_deletion_a_cut_block_and_an_addition(dcli, nv, gutter):
     assert all(old_rows(lines) == [] for lines in above(nv).values())
     assert {r: s for r, s in signs(nv).items() if s[0] != " ▎"} == {12: ("+▎", "NvtourDiffSignAdd"), 13: ("+▎", "NvtourDiffSignAdd")}
     assert tints(nv) == [12, 13] and spans(nv, "NvtourDiffAddText") == []
+
+
+def test_an_empty_new_line_gets_the_tint(dcli, nv, gutter):
+    ok(dcli("start", "Empty"))
+    ok(dcli("step", "m.lua:5-8", "--diff", "base"))  # the added lines have an empty line: 6
+    assert nv.api.buf_get_lines(find_buf(nv, "/m.lua").handle, 5, 6, False) == [""]
+    marks = dmarks(nv, "/m.lua")
+    assert sorted(d["row"] for d in marks if d.get("hl_group") == "NvtourDiffAdd" and d["hl_eol"]) == [4, 5, 6, 7]
 
 
 def test_without_the_tint(dcli, nv, gutter):
@@ -1016,7 +1032,7 @@ def test_the_other_steps(dcli, nv, gutter):
     ok(dcli("step", "v.c:18-26", "--diff", "base", "--jump"))
     below = next(d for d in dmarks(nv) if d["row"] == 8 and d.get("virt_lines") and not d.get("virt_lines_above"))
     assert [vtext(content(line)) for line in below["virt_lines"]] == ["diff @base: +0 −0 ~3"]
-    assert not any(d.get("line_hl_group") or d.get("hl_group") == "NvtourDiffAddText" for d in dmarks(nv) if d["row"] < 9)
+    assert not any(d.get("hl_group") in ("NvtourDiffAdd", "NvtourDiffAddText") for d in dmarks(nv) if d["row"] < 9)
     assert all(old_rows(lines) == [] for r, lines in above(nv).items() if r < 9)
     # the rewrite: auto gives split, drawn as inline for now
     s = status(dcli)["steps"][1]["diff"]

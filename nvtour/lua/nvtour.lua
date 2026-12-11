@@ -2832,9 +2832,9 @@ function dv.layout(step)
   return L
 end
 
---- Put the diff marks of new line `l` on `opts`, the extmark of the line (see render_step): the mark
---- in the first cell of the sign (the second cell stays: the bar or the bracket) and the tint. A sign
---- has one highlight group: the mark takes it, so the bar has the colour of the mark on these lines.
+--- Put the diff mark of new line `l` on `opts`, the extmark of the line (see render_step): the mark
+--- in the first cell of the sign (the second cell stays: the bar or the bracket). A sign has one
+--- highlight group: the mark takes it, so the bar has the colour of the mark on these lines.
 function dv.line_opts(L, l, opts)
   local mark = L.sign[l]
   if not mark then
@@ -2842,9 +2842,6 @@ function dv.line_opts(L, l, opts)
   end
   opts.sign_text = mark .. (opts.sign_text and vim.fn.strcharpart(opts.sign_text, 1, 1) or " ")
   opts.sign_hl_group = mark == "~" and "NvtourDiffSignChange" or "NvtourDiffSignAdd"
-  if dv.bg() then
-    opts.line_hl_group = "NvtourDiffAdd"
-  end
 end
 
 --- The syntax chunks of the old lines of `step` (code_chunks), made once on the whole old file, so
@@ -3065,6 +3062,11 @@ end
 function dv.draw(step, L, win, add, bar)
   for _, blk in ipairs(L.blocks) do
     for b = blk.n1, blk.n2 do
+      -- The tint is a highlight of the whole line (to the window edge with hl_eol), below the
+      -- words: a line_hl_group is put over the highlights of the characters and hides the words.
+      if dv.bg() then
+        add(b - 1, { end_row = b, end_col = 0, hl_group = "NvtourDiffAdd", hl_eol = true, priority = 110 })
+      end
       local p = blk.pb[b]
       for _, sp in ipairs(p and p.words and p.words.b or {}) do
         add(b - 1, { end_col = sp[2], hl_group = "NvtourDiffAddText", priority = 130 }, sp[1])
