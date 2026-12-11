@@ -39,6 +39,8 @@ local function new_state()
     pending_folds = {},
     added_bufs = {},
     refs = {}, -- [sha .. ":" .. file] = { buf, file, rel, ref, sha, lines }: buffers of steps at a git ref
+    dv_cache = {}, -- [buf] = { tick, by = { [base key] = hunks } }: the diffs of the buffer (see "Diff steps")
+    dv_override = setmetatable({}, { __mode = "k" }), -- [step] = the view that the reader chose for it
     diagrams = {}, -- [name] = { name, file, buf, lines, header, links = { { text, file, l1, l2 } } }
     diagram_split = nil, -- the side of a new diagram window from the last 'diagram --split' (default "above")
     sheet_pending = {}, -- { timer, step }: the debounced 'sheet goto' that waits to start (see "Sheet link")
@@ -443,9 +445,27 @@ local function split_lines(text)
   return out
 end
 
+-- A step with `diff` has a new side (its buffer) and an old side (the base). step.diff is
+-- { ref, sha, key, missing }: the base is the blob S.refs[key] (key = sha .. ":" .. file), or an
+-- empty file when the file is not at the base (`missing`). These fields are separate from
+-- step.sha: a step with `sha` is at a git ref (its buffer is the ref buffer). A hunk is
+-- { sa, ca, sb, cb } as vim.diff gives it, over the whole file, with `a` and `b`: its first old
+-- and new line. The functions (see "Diff steps" below) are in one table: the main chunk has at
+-- most 200 local variables.
+local dv = {
+  -- The rules of dv.auto: split when the old lines that inline shows are `old` or more and the
+  -- changed rows are `ratio` of the merged rows or more, or when a block of changes has `side` or
+  -- more lines on both sides and less than `paired` of its lines are paired.
+  AUTO = { old = 8, ratio = 0.6, side = 5, paired = 0.5 },
+  WORDS = 0.6, -- a pair of lines with more changed non-blank bytes than this gets no word spans
+  VIEWS = { inline = true, split = true, flip = true },
+}
+
 -- The parts of a step (see "Parts"): the places in its range that its note links to. Part i has the
 -- letter "a", "b", ... and is { o1, o2, text, spec }: its lines as offsets from l1 (so they follow
 -- the step when it moves), an optional expression in those lines, and the range as the agent gave it.
+-- A part on the old side of a diff step (`old:`) is { old = true, a1, a2, text, spec }: absolute
+-- lines of the base, which does not change.
 -- The note links words, a sentence or a paragraph to a part with [words](a), or to several with
 -- [words](a,c). The table also has the --expect texts: a Lua chunk has at most 200 local variables.
 local part = {
@@ -633,8 +653,16 @@ function part.letter(i)
   return string.char(96 + i)
 end
 
---- The lines (l1, l2) of part `p` of `step`, in the range of the step.
+--- The lines (l1, l2) of part `p` of `step`, in the range of the step. A part on the old side of a
+--- diff step (`old`, old lines a1-a2) gives the new lines that its old lines map to.
 function part.lines(step, p)
+  if p.old then
+    local hunks = step.diff and valid_buf(step.buf) and api.nvim_buf_is_loaded(step.buf) and dv.buf_hunks(step.buf, step.diff)
+    local b1 = hunks and dv.map(hunks, p.a1, true) or step.l1
+    local b2 = hunks and dv.map(hunks, p.a2, true) or b1
+    b1 = math.min(math.max(b1, step.l1), step.l2)
+    return b1, math.min(math.max(b2, b1), step.l2)
+  end
   local p1 = math.min(step.l1 + p.o1, step.l2)
   return p1, math.min(math.max(step.l1 + p.o2, p1), step.l2)
 end
@@ -643,8 +671,11 @@ end
 function part.specs(step)
   local out = {}
   for i, p in ipairs(step.parts or {}) do
-    local p1, p2 = part.lines(step, p)
-    out[i] = ("%s: %s (lines %d-%d)%s"):format(part.letter(i), p.spec or "?", p1, p2, p.text and (" `" .. p.text .. "`") or "")
+    local p1, p2 = p.a1, p.a2
+    if not p.old then
+      p1, p2 = part.lines(step, p)
+    end
+    out[i] = ("%s: %s (%slines %d-%d)%s"):format(part.letter(i), p.spec or "?", p.old and "old " or "", p1, p2, p.text and (" `" .. p.text .. "`") or "")
   end
   return #out > 0 and out or nil
 end
@@ -690,6 +721,341 @@ function part.focus_is(step, ks, card)
   local f = S.part_focus
   return f ~= nil and f.step == step and (card or not f.card) and table.concat(f.ks, ",") == table.concat(ks, ",")
 end
+
+---------------------------------------------------------------------------
+-- Diff steps: a step that shows its range against a base version of its file
+---------------------------------------------------------------------------
+
+--- The text of the list `lines` for vim.diff: no lines is an empty text, not one empty line.
+function dv.text(lines)
+  return #lines == 0 and "" or (table.concat(lines, "\n") .. "\n")
+end
+
+--- The hunks of the whole file from `old` to `new` (lists of lines), with linematch, so a hunk
+--- with ca == cb pairs its lines one to one. A count of 0 gives the line before the change as its
+--- start (sa or sb): `a` (or `b`) is then the line after it. nil when vim.diff fails.
+function dv.hunks(old, new)
+  local diff = vim.text and vim.text.diff or vim.diff
+  local ok, hunks = pcall(diff, dv.text(old), dv.text(new), { result_type = "indices", linematch = 60, algorithm = "histogram" })
+  if not ok or type(hunks) ~= "table" then
+    return nil
+  end
+  for _, h in ipairs(hunks) do
+    h.a = h[2] == 0 and h[1] + 1 or h[1]
+    h.b = h[4] == 0 and h[3] + 1 or h[3]
+  end
+  return hunks
+end
+
+--- New line `l` mapped to the old side (with `back`: old line `l` mapped to the new side): the same
+--- line when it is not in a change, else the first line of the change on the other side (after a
+--- pure addition or deletion: the line after it). Not clipped to the lines of the other side.
+function dv.map(hunks, l, back)
+  local offset = 0
+  for _, h in ipairs(hunks) do
+    local fs, fc, ts, tc = h.b, h[4], h.a, h[2]
+    if back then
+      fs, fc, ts, tc = h.a, h[2], h.b, h[4]
+    end
+    if l < fs then
+      break
+    end
+    if l < fs + fc then
+      return ts
+    end
+    offset = (ts + tc) - (fs + fc)
+  end
+  return l + offset
+end
+
+--- The diff of new lines l1-l2: { l1, l2, o1, o2, items, cut, blocks, stats, rows, new_rows }.
+--- A hunk is in the range when it has a new line in l1-l2, or when it is a pure deletion after new
+--- line sb with l1 <= sb < l2 (between two lines of the range). A deletion directly above l1 or
+--- below l2 is not in it. o1-o2 are the old lines that go with the range: from the old line of l1
+--- to the old line of l2, with all old lines of each hunk in it (o2 = o1 - 1: no old lines).
+--- - items: { kind = add|delete|change, new = { b1, b2 }, old = { a1, a2 }, pairs = { { a, b } } },
+---   in file order; an empty side has b2 = b1 - 1 (or a2 = a1 - 1). A hunk with ca == cb pairs its
+---   lines; the other hunks have no pairs.
+--- - cut: the new lines { b1, b2 } of each hunk that has new lines in and out of the range.
+--- - blocks: { a, b, pairs } for each run of items with no unchanged line between them.
+--- - stats: the lines that the step shows. `added`: the new lines in the range that are not
+---   paired; `changed`: the pairs whose new line is in the range; `deleted`: the other old lines of
+---   its hunks (all old lines of a hunk are shown, also when the range cuts it). So deleted +
+---   changed is the number of old lines that the inline view shows.
+--- - rows: the lines of the range; new_rows: those that are in a hunk.
+function dv.range(hunks, l1, l2)
+  local stats = { added = 0, deleted = 0, changed = 0 }
+  local r = { l1 = l1, l2 = l2, items = {}, cut = {}, blocks = {}, stats = stats, rows = l2 - l1 + 1, new_rows = 0 }
+  local o1, o2, last_old = dv.map(hunks, l1), nil, nil -- last_old: the last old line of the hunks in it
+  local offset = 0 -- old = new + offset for the unchanged lines before the hunk
+  for _, h in ipairs(hunks) do
+    local ca, cb = h[2], h[4]
+    local b2 = h.b + cb - 1
+    if o2 == nil then
+      if l2 < h.b then
+        o2 = l2 + offset
+      elseif l2 <= b2 then
+        o2 = h.a + ca - 1 -- l2 is in the hunk: its last old line
+      else
+        offset = h.a + ca - h.b - cb
+      end
+    end
+    if h.b > l2 then
+      break
+    end
+    if (cb > 0 and b2 >= l1) or (cb == 0 and l1 <= h[3] and h[3] < l2) then
+      local kind = ca == 0 and "add" or cb == 0 and "delete" or "change"
+      local item = { kind = kind, new = { h.b, b2 }, old = { h.a, h.a + ca - 1 }, pairs = {} }
+      local shown = math.max(0, math.min(b2, l2) - math.max(h.b, l1) + 1) -- its new lines in the range
+      if ca == cb then
+        for k = 0, ca - 1 do
+          item.pairs[k + 1] = { h.a + k, h.b + k }
+        end
+        stats.changed, stats.deleted = stats.changed + shown, stats.deleted + ca - shown
+      else
+        stats.added, stats.deleted = stats.added + shown, stats.deleted + ca
+      end
+      if cb > 0 and (h.b < l1 or b2 > l2) then
+        r.cut[#r.cut + 1] = { h.b, b2 }
+      end
+      r.new_rows = r.new_rows + shown
+      local last, block = r.items[#r.items], r.blocks[#r.blocks]
+      if not (last and last.old[2] + 1 == h.a and last.new[2] + 1 == h.b) then
+        block = { a = 0, b = 0, pairs = 0 }
+        r.blocks[#r.blocks + 1] = block
+      end
+      block.a, block.b, block.pairs = block.a + ca, block.b + cb, block.pairs + #item.pairs
+      r.items[#r.items + 1] = item
+      o1 = math.min(o1, h.a)
+      last_old = math.max(last_old or (h.a + ca - 1), h.a + ca - 1)
+    end
+  end
+  o2 = o2 or (l2 + offset)
+  r.o1, r.o2 = o1, math.max(o2, last_old or o2)
+  return r
+end
+
+--- The tokens of `s` and the byte where each starts: a run of [%w_], a run of white space, or one
+--- other (UTF-8) character.
+function dv.tokens(s)
+  local toks, pos, i = {}, {}, 1
+  while i <= #s do
+    local e = s:match("^[%w_]+()", i) or s:match("^%s+()", i)
+    if not e then
+      local c = s:byte(i)
+      e = math.min(i + (c >= 0xF0 and 4 or c >= 0xE0 and 3 or c >= 0xC0 and 2 or 1), #s + 1)
+    end
+    toks[#toks + 1], pos[#pos + 1] = s:sub(i, e - 1), i
+    i = e
+  end
+  return toks, pos
+end
+
+--- The changed words of a pair of lines: { a = spans, b = spans }, a span is { s, e } (0-based byte
+--- columns, e not included) on the old line `a` or the new line `b`. nil when more than dv.WORDS of
+--- the non-blank bytes of both lines changed: the tint of the line is enough then.
+function dv.words(a, b)
+  local ta, pa = dv.tokens(a)
+  local tb, pb = dv.tokens(b)
+  local diff = vim.text and vim.text.diff or vim.diff
+  local ok, hunks = pcall(diff, dv.text(ta), dv.text(tb), { result_type = "indices" })
+  if not ok or type(hunks) ~= "table" then
+    return nil
+  end
+  local out, changed = { a = {}, b = {} }, 0
+  local function span(spans, toks, pos, s, c)
+    if c == 0 then
+      return
+    end
+    for k = s, s + c - 1 do
+      changed = changed + #toks[k]:gsub("%s", "")
+    end
+    spans[#spans + 1] = { pos[s] - 1, pos[s + c - 1] + #toks[s + c - 1] - 1 }
+  end
+  for _, h in ipairs(hunks) do
+    span(out.a, ta, pa, h[1], h[2])
+    span(out.b, tb, pb, h[3], h[4])
+  end
+  local total = #a:gsub("%s", "") + #b:gsub("%s", "")
+  if total > 0 and changed > dv.WORDS * total then
+    return nil
+  end
+  return out
+end
+
+--- The view that suits the diff `info` (a dv.range with `missing`): "split" for a rewrite of a
+--- block (see dv.AUTO), else "inline" (only additions, or small changes). Never "flip".
+function dv.auto(info)
+  local A, st = dv.AUTO, info.stats
+  local old = st.deleted + st.changed -- the old lines that inline shows
+  if info.missing or old == 0 then
+    return "inline"
+  end
+  if old >= A.old and info.new_rows + old >= A.ratio * (info.rows + old) then
+    return "split"
+  end
+  for _, b in ipairs(info.blocks) do
+    if b.a >= A.side and b.b >= A.side and 2 * b.pairs < A.paired * (b.a + b.b) then
+      return "split"
+    end
+  end
+  return "inline"
+end
+
+--- The base of a step from the arguments `a` (diff_ref, diff_sha, diff_rel, diff_lines,
+--- diff_missing) for `file`: { ref, sha, key, missing }. The lines go into S.refs[key], so a step at
+--- that ref shares them (and its buffer).
+function dv.base(a, file)
+  if not a.diff_sha then
+    fail("the diff base has no commit (the CLI did not send it)", 5)
+  end
+  local key = a.diff_sha .. ":" .. file
+  if a.diff_missing then
+    return { ref = a.diff_ref, sha = a.diff_sha, key = key, missing = true }
+  end
+  if not S.refs[key] then
+    S.refs[key] = { file = file, rel = a.diff_rel or relpath(file), ref = a.diff_ref, sha = a.diff_sha, lines = a.diff_lines or {} }
+  end
+  return { ref = a.diff_ref, sha = a.diff_sha, key = key }
+end
+
+--- The lines of the base `d` (a step.diff).
+function dv.old_lines(d)
+  return (not d.missing and S.refs[d.key] and S.refs[d.key].lines) or {}
+end
+
+--- Check the diff fields of a step to be: its base `d` (nil: none), its `view`, its suggested code,
+--- its diagram and the commit `sha` of its buffer (nil: the working tree).
+function dv.check(d, view, suggest, diagram, sha)
+  if d and diagram then
+    fail("a step on a diagram has no diff (--diff and --diagram cannot be used together)", 2)
+  end
+  if d and suggest then
+    fail("a step cannot have both a diff and suggested code (--diff and --suggest)", 2)
+  end
+  if view and not dv.VIEWS[view] then
+    fail(("bad diff view %q: use inline, split or flip"):format(tostring(view)), 2)
+  end
+  if view and not d and not suggest then
+    fail("--diff-view needs --diff or --suggest", 2)
+  end
+  if d and sha and d.sha == sha then
+    fail(("the step is at %s itself"):format(d.ref), 6)
+  end
+end
+
+--- The hunks of `buf` against the base `d`, cached per (buf, changedtick, base key) in
+--- S.dv_cache, so the steps on a buffer share them and an edit gives new ones.
+function dv.buf_hunks(buf, d)
+  local tick = api.nvim_buf_get_changedtick(buf)
+  local c = S.dv_cache[buf]
+  if not c or c.tick ~= tick then
+    c = { tick = tick, by = {} }
+    S.dv_cache[buf] = c
+  end
+  local h = c.by[d.key]
+  if not h then
+    h = dv.hunks(dv.old_lines(d), api.nvim_buf_get_lines(buf, 0, -1, false))
+    c.by[d.key] = h
+  end
+  return h
+end
+
+--- Forget the cached hunks of `buf` (its content was replaced, or it was made again).
+function dv.forget(buf)
+  if buf then
+    S.dv_cache[buf] = nil
+  end
+end
+
+--- The diff of `step` now (dv.range with `missing`), or nil: no diff, or no lines (lost, or the
+--- buffer is not loaded).
+function dv.info(step)
+  local d = step.diff
+  if not d or step.lost or not valid_buf(step.buf) or not api.nvim_buf_is_loaded(step.buf) then
+    return nil
+  end
+  local hunks = dv.buf_hunks(step.buf, d)
+  if not hunks then
+    return nil
+  end
+  local r = dv.range(hunks, step.l1, step.l2)
+  r.missing = d.missing
+  return r
+end
+
+--- The view of `step` and where it comes from: the key of the reader (S.dv_override), the
+--- diff_view of the step, vim.g.nvtour_diff_view (when it is not "auto"), else dv.auto of `info`.
+--- A step whose file is not at the base has inline only.
+function dv.view(step, info)
+  local v, from = S.dv_override[step], "key"
+  if not v then
+    v, from = step.diff_view, "step"
+  end
+  if not v and dv.VIEWS[vim.g.nvtour_diff_view] then
+    v, from = vim.g.nvtour_diff_view, "option"
+  end
+  if not v then
+    v, from = info and dv.auto(info) or "inline", "auto"
+  end
+  if step.diff and step.diff.missing and v ~= "inline" then
+    v, from = "inline", "auto"
+  end
+  return v, from
+end
+
+--- The diff of `step` for the CLI: { ref, sha, missing, o1, o2, added, deleted, changed, view,
+--- view_from }; nil for a step without a diff. `info`: its dv.info (computed when nil).
+function dv.result(step, info)
+  local d = step.diff
+  if not d then
+    return nil
+  end
+  info = info or dv.info(step)
+  local view, from = dv.view(step, info)
+  local out = { ref = d.ref, sha = d.sha, missing = d.missing and true or false, view = view, view_from = from }
+  if info then
+    out.o1, out.o2 = info.o1, info.o2
+    out.added, out.deleted, out.changed = info.stats.added, info.stats.deleted, info.stats.changed
+  end
+  return out
+end
+
+--- The old lines o1-o2 of the diff `r` in the base lines `old`.
+function dv.old_range(old, r)
+  return vim.list_slice(old, r.o1, r.o2)
+end
+
+--- The warnings of step `n` on `file` with the diff `r` against `ref`: a hunk that the range cuts,
+--- or no change in the range.
+function dv.warn(n, file, ref, r)
+  local function lines(l1, l2)
+    return l1 == l2 and tostring(l1) or (l1 .. "-" .. l2)
+  end
+  if #r.items == 0 then
+    warn(("step %d: no change against %s in %s"):format(n, ref, lines(r.l1, r.l2)))
+    return
+  end
+  if #r.cut == 0 then
+    return
+  end
+  local u1, u2, at = r.l1, r.l2, {}
+  for _, c in ipairs(r.cut) do
+    u1, u2 = math.min(u1, c[1]), math.max(u2, c[2])
+    at[#at + 1] = lines(c[1], c[2])
+  end
+  warn(("step %d: the range cuts the change at lines %s; use %s:%s"):format(n, table.concat(at, " and "), relpath(file), lines(u1, u2)))
+end
+
+-- For the tests.
+function M._dv_range(old, new, l1, l2)
+  return dv.range(dv.hunks(old, new), l1, l2)
+end
+function M._dv_map(old, new, l, back)
+  return dv.map(dv.hunks(old, new), l, back)
+end
+M._dv_words = dv.words
+M._dv_auto = dv.auto
 
 local render_step -- forward declaration
 local attach_buf -- forward declaration (see "Steps follow edits")
@@ -758,19 +1124,28 @@ local function read_anchor(buf, id, tail, ns)
 end
 
 --- The first problem of lines l1-l2 of `buf` as a text: the range is beyond the end, or a text of
---- `expect` is not in it. nil when the range is fine.
-local function range_problem(buf, l1, l2, expect)
+--- `expect` is not in it. nil when the range is fine. `d`: the base of a diff step, whose old lines
+--- can have the text too.
+local function range_problem(buf, l1, l2, expect, d)
   local count = api.nvim_buf_line_count(buf)
   if l1 < 1 or l2 > count then
     return ("range %d-%d is beyond the end of the file (%d lines)"):format(l1, l2, count)
   end
   local lines = api.nvim_buf_get_lines(buf, l1 - 1, l2, false)
+  local old -- the old lines of the range, when a text is not in the new ones
   for _, text in ipairs(part.expect_list(expect) or {}) do
     local found = false
     for _, line in ipairs(lines) do
       if line:find(text, 1, true) then
         found = true
         break
+      end
+    end
+    if not found and d then
+      local hunks = dv.buf_hunks(buf, d)
+      old = old or (hunks and dv.old_range(dv.old_lines(d), dv.range(hunks, l1, l2))) or {}
+      for _, line in ipairs(old) do
+        found = found or line:find(text, 1, true) ~= nil
       end
     end
     if not found then
@@ -821,7 +1196,8 @@ local function reanchor_step(step)
     return
   end
   del_anchor(step)
-  local why = range_problem(buf, step.l1, step.l2, step.expect)
+  dv.forget(buf)
+  local why = range_problem(buf, step.l1, step.l2, step.expect, step.diff)
   if why then
     step.lost, step.lost_reason = true, why
   else
@@ -900,6 +1276,9 @@ local function sync_buf(buf)
   for _, s in ipairs(S.tour.steps) do
     if s.buf == buf then
       sync_step(s)
+      if s.diff and s.dv_tick ~= api.nvim_buf_get_changedtick(buf) then
+        s.stale = true -- an edit changes its diff, also inside a range that did not move
+      end
       stale = stale or s.stale == true
     end
   end
@@ -938,6 +1317,7 @@ local function ensure_ref_buf(r)
   if valid_buf(r.buf) then
     pcall(api.nvim_buf_delete, r.buf, { force = true })
   end
+  dv.forget(r.buf)
   local buf = api.nvim_create_buf(true, true)
   unique_name(("nvtour://%s/%s"):format(r.ref, r.rel), buf)
   local bo = vim.bo[buf]
@@ -2344,6 +2724,9 @@ render_step = function(step, win)
   end
   step.extmark_ids = {}
   step.stale = nil
+  if step.diff and valid_buf(buf) then
+    step.dv_tick = api.nvim_buf_get_changedtick(buf) -- the diff it was drawn with
+  end
   if step.lost then
     return -- its lines are gone: nothing to mark
   end
@@ -3892,24 +4275,8 @@ end
 --- Line `l` of the lines `new` mapped to the lines `old` of another version of the file: the same
 --- line when it did not change, else the first line of the change.
 function anim.map_line(old, new, l)
-  local ok, hunks = pcall(vim.diff, table.concat(old, "\n") .. "\n", table.concat(new, "\n") .. "\n", { result_type = "indices" })
-  if not ok then
-    return math.min(l, #old)
-  end
-  local offset = 0
-  for _, h in ipairs(hunks) do
-    local sa, ca, sb, cb = h[1], h[2], h[3], h[4]
-    -- A count of 0 gives the line before the change as its start.
-    local astart, bstart = ca == 0 and sa + 1 or sa, cb == 0 and sb + 1 or sb
-    if l < bstart then
-      break
-    end
-    if l < bstart + cb then
-      return math.max(1, math.min(astart, #old))
-    end
-    offset = (astart + ca) - (bstart + cb)
-  end
-  return math.max(1, math.min(l + offset, #old))
+  local hunks = dv.hunks(old, new)
+  return math.max(1, math.min(hunks and dv.map(hunks, l) or l, #old))
 end
 
 --- Keys of the rows of the text area of `win` (1 = the first row) that show buffer text: two rows
@@ -4581,6 +4948,8 @@ local function reset(keep_panel)
   -- The list is reused by the next tour, so the 10-deep quickfix stack does not fill up.
   S.tour = { title = "", steps = {}, current = 0, qf_id = qf_id, chapters = {} }
   S.refs = {} -- their buffers are deleted below with the other nvtour:// buffers
+  S.dv_cache = {}
+  S.dv_override = setmetatable({}, { __mode = "k" })
   S.diagrams = {} -- the same
   S.diagram_split = nil
   S.panel.text = {}
@@ -4652,6 +5021,8 @@ local function step_result(step, extra)
     resolved_from = step.resolved_from,
     lost = step.lost or nil,
     text = step_text(step),
+    diff = dv.result(step),
+    diff_view = step.diff_view,
     keys = installed_keys(),
   }
   for k, v in pairs(extra or {}) do
@@ -5308,33 +5679,48 @@ M._resolve_query = resolve_query
 --- The parts `specs` of the step on lines l1-l2 of `buf` (or of the list `lines`), checked. A spec is
 --- { l1, l2 } or { query } (a text range, found in the lines of the step only), with `text` (an
 --- expression in its lines) and `spec` (as the agent wrote it). Each link of `note` must name a part.
---- Returns the parts { o1, o2, text, spec, src = the spec } (nil when there are none).
-function part.resolve(specs, note, buf, l1, l2, lines)
+--- A spec with `old` is on the old side of a diff step: `old` = { lines = the base, o1, o2 } has the
+--- old lines of the step (nil: the step has no diff). The letters count across both sides.
+--- Returns the parts { o1, o2, text, spec, src = the spec }, or { old = true, a1, a2, ... } for the
+--- old side (nil when there are none).
+function part.resolve(specs, note, buf, l1, l2, lines, old)
   local range = lines and vim.list_slice(lines, l1, l2) or api.nvim_buf_get_lines(buf, l1 - 1, l2, false)
   local out = {}
   for i, sp in ipairs(specs or {}) do
     local where = ("part %s (%s)"):format(part.letter(i), sp.spec or "?")
+    local f1, f2, flines, side = l1, l2, range, "the step"
+    if sp.old then
+      if not old then
+        fail(where .. ": an old: part needs a diff step (--diff)", 2)
+      end
+      f1, f2, flines, side = old.o1, old.o2, vim.list_slice(old.lines, old.o1, old.o2), "the old lines of the step"
+    end
     local p1, p2 = sp.l1, sp.l2 or sp.l1
     if sp.query then
-      local ok, r1, r2 = pcall(resolve_query, range, sp.query, ("the step (lines %d-%d)"):format(l1, l2))
+      local ok, r1, r2 = pcall(resolve_query, flines, sp.query, ("%s (lines %d-%d)"):format(side, f1, f2))
       if not ok then
         fail(where .. ": " .. (type(r1) == "table" and r1.msg or tostring(r1)), 6)
       end
-      p1, p2 = l1 + r1 - 1, l1 + r2 - 1
+      p1, p2 = f1 + r1 - 1, f1 + r2 - 1
     end
-    if not p1 or p1 < l1 or p2 > l2 or p2 < p1 then
-      fail(("%s: lines %s-%s are not in the step (lines %d-%d)"):format(where, tostring(p1), tostring(p2), l1, l2), 6)
+    if not p1 or p1 < f1 or p2 > f2 or p2 < p1 then
+      fail(("%s: lines %s-%s are not in %s (lines %d-%d)"):format(where, tostring(p1), tostring(p2), side, f1, f2), 6)
     end
     if sp.text and sp.text ~= "" then
       local found = false
       for n = p1, p2 do
-        found = found or range[n - l1 + 1]:find(sp.text, 1, true) ~= nil
+        found = found or flines[n - f1 + 1]:find(sp.text, 1, true) ~= nil
       end
       if not found then
         fail(("%s: text %q is not in its lines %d-%d"):format(where, sp.text, p1, p2), 6)
       end
     end
-    out[i] = { o1 = p1 - l1, o2 = p2 - l1, text = (sp.text ~= "" and sp.text) or nil, spec = sp.spec, src = sp }
+    local text = (sp.text ~= "" and sp.text) or nil
+    if sp.old then
+      out[i] = { old = true, a1 = p1, a2 = p2, text = text, spec = sp.spec, src = sp }
+    else
+      out[i] = { o1 = p1 - l1, o2 = p2 - l1, text = text, spec = sp.spec, src = sp }
+    end
   end
   if #out > 26 then
     fail(("%d parts: a step has at most 26 (a-z)"):format(#out), 6)
@@ -5354,7 +5740,9 @@ end
 --- each expected text. A text range `a.query` gives l1 and l2 (the arguments are not used then).
 --- With `lines` (a list), those lines are checked and no buffer is loaded (`apply` checks the lines
 --- of a git blob or of a diagram that is not in nvim yet). Returns the buffer and the checked l1 and l2.
-local function checked_range(a, l1, l2, expect, lines)
+--- With `old` ({ lines, ref }: the base of a diff step), a text of `expect` can be in the old lines
+--- of the range instead.
+local function checked_range(a, l1, l2, expect, lines, old)
   -- Where the --expect text `text` is in `all` (the lines of the file) when it is not in the range
   -- that starts at `l1`: "; it is on line(s) ..." with at most 3 lines, the nearest to l1 first, or
   -- "; it is not in the file". Lets the agent fix the range without reading the file again.
@@ -5403,6 +5791,7 @@ local function checked_range(a, l1, l2, expect, lines)
     fail(("range %d-%d is beyond end of file (%d lines): %s"):format(l1, l2, count, doc_name(a)), 6)
   end
   local checked = get(l1, l2)
+  local old_r, old_lines -- the diff of the range and its old lines, when a text is not in the new ones
   for _, expect in ipairs(part.expect_list(expect) or {}) do
     local found = false
     for _, line in ipairs(checked) do
@@ -5411,11 +5800,25 @@ local function checked_range(a, l1, l2, expect, lines)
         break
       end
     end
+    if not found and old then
+      if not old_r then
+        old_r = dv.range(dv.hunks(old.lines, get(1, count)) or {}, l1, l2)
+        old_lines = dv.old_range(old.lines, old_r)
+      end
+      for _, line in ipairs(old_lines) do
+        found = found or line:find(expect, 1, true) ~= nil
+      end
+    end
     if not found then
       local first = checked[1] or ""
       local range = l1 == l2 and tostring(l1) or (l1 .. "-" .. l2)
       local at = a.ref and (" @" .. a.ref) or ""
-      fail(("--expect %q not found in %s:%s%s; line %d is %q%s"):format(expect, doc_path(a), range, at, l1, first,
+      local nor = ""
+      if old_r then
+        nor = old_r.o2 < old_r.o1 and (" (the step has no old lines @%s)"):format(old.ref)
+          or (" nor in the old lines %d-%d @%s"):format(old_r.o1, old_r.o2, old.ref)
+      end
+      fail(("--expect %q not found in %s:%s%s%s; line %d is %q%s"):format(expect, doc_path(a), range, at, nor, l1, first,
         expect_hint(get(1, count), expect, l1)), 6)
     end
   end
@@ -5439,6 +5842,8 @@ local function make_step(a, n, buf, l1, l2, link, from)
     note = a.note,
     via = (a.via ~= "" and a.via) or nil,
     suggest = (a.suggest and a.suggest ~= "") and split_lines(a.suggest) or nil,
+    diff = a.diff_ref and dv.base(a, a.file) or nil, -- the base of a diff step (see "Diff steps")
+    diff_view = a.diff_view,
     from = from,
     sheet = link,
     expect = part.expect_list(a.expect),
@@ -5492,8 +5897,12 @@ H.step = function(a)
   if not ROLES[role] then
     fail("unknown role: " .. tostring(role), 2)
   end
-  local buf, l1, l2 = checked_range(a, a.l1 or 0, a.l2 or a.l1 or 0, a.expect)
-  local parts = part.resolve(a.parts, a.note, buf, l1, l2, a.lines)
+  dv.check(a.diff_ref and { ref = a.diff_ref, sha = a.diff_sha }, a.diff_view, a.suggest and a.suggest ~= "", a.diagram, a.sha)
+  local base = a.diff_ref and dv.base(a, a.file) or nil
+  local old = base and dv.old_lines(base)
+  local buf, l1, l2 = checked_range(a, a.l1 or 0, a.l2 or a.l1 or 0, a.expect, nil, base and { lines = old, ref = base.ref })
+  local r = base and dv.range(dv.buf_hunks(buf, base) or {}, l1, l2)
+  local parts = part.resolve(a.parts, a.note, buf, l1, l2, a.lines, r and { lines = old, o1 = r.o1, o2 = r.o2 })
   local link = resolve_sheet(a.sheet, a.sheet_env)
   local steps = S.tour.steps
   local at = a.at or (#steps + 1)
@@ -5516,6 +5925,9 @@ H.step = function(a)
   local step = make_step(a, at, buf, l1, l2, link, from)
   step.parts = parts
   add_step(step, { jump = do_jump })
+  if r then
+    dv.warn(step.n, step.file, base.ref, r)
+  end
   rerender_all() -- the steps next to the new one show links to it
   if do_jump then
     update_qf(step.n)
@@ -5557,8 +5969,33 @@ H.edit = function(a)
   local l1, l2 = a.l1 or step.l1, a.l2 or a.l1 or step.l2
   local buf = step.buf
   local parts = step.parts
+  -- The diff: a new base (for the new location, when there is one; the CLI sends the base of a kept
+  -- diff again for a new file), '' removes it, else the step keeps it.
+  local diff = step.diff
+  if a.diff_ref == "" then
+    diff = nil
+  elseif a.diff_ref then
+    dv.check({ ref = a.diff_ref, sha = a.diff_sha }, nil, nil, loc.diagram, nil)
+    diff = dv.base(a, loc.file)
+  elseif diff and diff.key ~= diff.sha .. ":" .. tostring(loc.file) and not loc.diagram then
+    fail(("the diff @%s is of another file; give --diff again"):format(diff.ref), 2)
+  end
+  local view = step.diff_view
+  if a.diff_view == "" then
+    view = nil
+  elseif a.diff_view then
+    view = a.diff_view
+  end
+  local suggest = step.suggest ~= nil
+  if a.suggest ~= nil then
+    suggest = a.suggest ~= ""
+  end
+  dv.check(diff, view, suggest, loc.diagram, loc.sha)
+  local r
   if moved or not step.lost then -- a lost step has no lines to check; only a new location gives it some
-    buf, l1, l2 = checked_range(loc, l1, l2, a.expect)
+    local old = diff and dv.old_lines(diff)
+    buf, l1, l2 = checked_range(loc, l1, l2, a.expect, nil, diff and { lines = old, ref = diff.ref })
+    r = diff and dv.range(dv.buf_hunks(buf, diff) or {}, l1, l2)
     -- New parts replace the old ones ({} removes them); the old ones are checked again on the lines.
     local specs = a.parts
     if specs == nil then
@@ -5571,7 +6008,7 @@ H.edit = function(a)
     if note == nil then
       note = step.note
     end
-    parts = part.resolve(specs, note, buf, l1, l2, loc.lines)
+    parts = part.resolve(specs, note, buf, l1, l2, loc.lines, r and { lines = old, o1 = r.o1, o2 = r.o2 })
   end
   if moved then
     step.query, step.resolved_from = a.query, a.resolved_from
@@ -5603,6 +6040,7 @@ H.edit = function(a)
   if a.suggest ~= nil then
     step.suggest = a.suggest ~= "" and split_lines(a.suggest) or nil
   end
+  step.diff, step.diff_view = diff, view
   if a.from == 0 then
     step.from = nil
   elseif a.from then
@@ -5617,6 +6055,9 @@ H.edit = function(a)
   local link_changed = link_given and not same_link(step.sheet, link)
   if link_given then
     step.sheet = link
+  end
+  if r then
+    dv.warn(step.n, step.file, diff.ref, r)
   end
   rerender_all()
   if a.jump then
@@ -6251,6 +6692,14 @@ local function apply_tour(a)
         st.lines = blobs[key]
       end
     end
+    if st.diff_sha then -- the base of a diff step; a step at that ref shares the lines
+      local key = st.diff_sha .. ":" .. st.file
+      if st.diff_lines then
+        blobs[key] = st.diff_lines
+      else
+        st.diff_lines = blobs[key]
+      end
+    end
     if not st.skip and not (st.diagram and diagram_failed[st.diagram]) then
       check("step", i, function()
         if not ROLES[st.role or "info"] then
@@ -6264,8 +6713,17 @@ local function apply_tour(a)
             fail(("no diagram %q in the file%s"):format(st.diagram, append and " or in the tour" or ""), 6)
           end
         end
-        local buf, l1, l2 = checked_range(st, st.l1 or 0, st.l2 or st.l1 or 0, st.expect, lines)
-        local parts = part.resolve(st.parts, st.note, buf, l1, l2, lines)
+        -- The base of a diff step: its lines came with this step or with one before it (no buffer yet).
+        local db = st.diff_ref and { ref = st.diff_ref, sha = st.diff_sha, missing = st.diff_missing } or nil
+        dv.check(db, st.diff_view, st.suggest and st.suggest ~= "", st.diagram, st.sha)
+        local old = db and (not db.missing and st.diff_lines or {})
+        local buf, l1, l2 = checked_range(st, st.l1 or 0, st.l2 or st.l1 or 0, st.expect, lines, db and { lines = old, ref = db.ref })
+        local r
+        if db then
+          r = dv.range(dv.hunks(old, lines or api.nvim_buf_get_lines(buf, 0, -1, false)) or {}, l1, l2)
+          r.missing = db.missing
+        end
+        local parts = part.resolve(st.parts, st.note, buf, l1, l2, lines, r and { lines = old, o1 = r.o1, o2 = r.o2 })
         if st.from and (st.from < 1 or st.from > base + i - 1) then
           fail(("from %d: no such step before this one (%d step(s) come before it)"):format(st.from, base + i - 1), 6)
         end
@@ -6281,7 +6739,10 @@ local function apply_tour(a)
           running = pending_name
         end
         running = chapter or running
-        plan[i] = { st = st, l1 = l1, l2 = l2, parts = parts, link = link, chapter = chapter, in_chapter = running, text = first_text(buf, lines, l1) }
+        plan[i] = { st = st, l1 = l1, l2 = l2, parts = parts, link = link, chapter = chapter, in_chapter = running, text = first_text(buf, lines, l1), dv = r }
+        if r then
+          dv.warn(base + i, st.file, db.ref, r)
+        end
       end)
     end
   end
@@ -6326,6 +6787,8 @@ local function apply_tour(a)
         chapter = p.in_chapter,
         resolved_from = st.resolved_from,
         text = p.text,
+        diff = p.dv and dv.result({ diff = { ref = st.diff_ref, sha = st.diff_sha, missing = st.diff_missing }, diff_view = st.diff_view }, p.dv),
+        diff_view = st.diff_view,
       }
     end
     return { ok = true, check = true, steps = out, total = base + #plan }
@@ -6410,6 +6873,16 @@ H.apply = function(a)
   return res
 end
 
+--- What `edit N` needs to read the base of a diff from git (the runtime runs no git): the file and
+--- the diagram of step `a.n`, and its diff { ref, sha }. No `step` when there is no such step.
+H.step_base = function(a)
+  local s = S.tour.steps[a.n or 0]
+  if not s then
+    return { ok = true }
+  end
+  return { ok = true, step = { file = s.file, diagram = s.diagram, diff = s.diff and { ref = s.diff.ref, sha = s.diff.sha } or nil } }
+end
+
 H.status = function()
   sync_all()
   for buf in pairs(S.focus) do
@@ -6443,6 +6916,8 @@ H.status = function()
       expect = part.expect_list(s.expect),
       parts = part.specs(s),
       suggest = s.suggest,
+      diff = dv.result(s),
+      diff_view = s.diff_view,
       sheet = s.sheet and sheet_label(s.sheet) or nil,
     }
   end

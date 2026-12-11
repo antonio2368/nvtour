@@ -76,13 +76,15 @@ class Blob:
     rel: str  # path relative to the git toplevel
     sha: str  # the commit the ref pointed to
     text: str
+    missing: bool = False  # the file is not at the commit (only with ``missing_ok``)
 
 
-def blob_at(path: str, ref: str) -> Blob:
+def blob_at(path: str, ref: str, missing_ok: bool = False) -> Blob:
     """Content of ``path`` at ``ref``, bound to the commit ``ref`` points to now.
 
     ``path`` does not have to exist in the working tree: the toplevel is found from its nearest
-    existing directory.
+    existing directory. With ``missing_ok``, a file that is not at the commit gives an empty blob
+    with ``missing``; a bad ref, or a path that is not a file there (a directory), still raises.
     """
     directory = os.path.dirname(path) or "."
     while not os.path.isdir(directory) and os.path.dirname(directory) != directory:
@@ -99,5 +101,7 @@ def blob_at(path: str, ref: str) -> Blob:
     sha = out.stdout.decode().strip()
     out = _git(top, "cat-file", "blob", f"{sha}:{rel}")
     if out.returncode != 0:
+        if missing_ok and _git(top, "cat-file", "-e", f"{sha}:{rel}").returncode != 0:
+            return Blob(rel=rel, sha=sha, text="", missing=True)
         raise NvtourError(EXIT_BAD_FILE, f"{rel} is not a file at {ref}: {_err(out)}")
     return Blob(rel=rel, sha=sha, text=out.stdout.decode("utf-8", "replace"))

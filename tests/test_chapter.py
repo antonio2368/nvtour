@@ -325,7 +325,7 @@ def test_chapter_keys_with_steps_before_the_first_chapter(cli, nv):
 def test_chapter_keys_without_chapters_notify(cli, nv):
     tour(cli, 2)
     nv.command("let g:msgs = []")
-    nv.exec_lua("vim.notify = function(m) vim.g.msgs = vim.list_extend(vim.g.msgs, { m }) end")
+    nv.exec_lua("_G.old_notify = vim.notify; vim.notify = function(m) vim.g.msgs = vim.list_extend(vim.g.msgs, { m }) end")
     try:
         nv.input("]c")
         nv.input("[c")
@@ -336,7 +336,7 @@ def test_chapter_keys_without_chapters_notify(cli, nv):
         nv.input("]c")
         assert current(nv) == 1
     finally:
-        nv.exec_lua("vim.notify = nil")
+        nv.exec_lua("vim.notify = _G.old_notify")
         nv.command("unlet g:msgs")
 
 

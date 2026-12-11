@@ -27,6 +27,7 @@ from .errors import (
 )
 
 ROLES = ["fault", "flow", "fix", "context", "info"]
+DIFF_VIEWS = ["inline", "split", "flip"]
 
 SHEET_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*\Z")  # the id rule of `sheet`
 SHEET_STEP_ID_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*\Z")
@@ -178,6 +179,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("spec", metavar="FILE:L1[-L2]|FILE:/TEXT/", help="the location, by line numbers or by text; "
                    "L1[-L2] or /TEXT/ with --diagram")
     p.add_argument("--ref", metavar="GITREF", help="show FILE as it is at GITREF (read-only), not the working tree")
+    p.add_argument("--diff", metavar="GITREF", help="show the range against FILE at GITREF (the old and the new code)")
+    p.add_argument("--diff-view", choices=DIFF_VIEWS, help="the view of the diff (default: chosen from its shape)")
     p.add_argument("--diagram", metavar="NAME", help="put the step on lines L1[-L2] of diagram NAME")
     p.add_argument("--note", metavar="TEXT", help="note text, or - to read stdin")
     p.add_argument("--label")
@@ -187,7 +190,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "(repeat it for more texts)")
     p.add_argument("--part", metavar="L1[-L2]|/TEXT/", action="append",
                    help="a part of the range that the note links to with [words](a) (the first part is a, "
-                        "then b, ...); a text range is found in the lines of the step (repeat it for more parts)")
+                        "then b, ...); a text range is found in the lines of the step (repeat it for more parts; "
+                        "old:/TEXT/ is in the old lines of a --diff step)")
     p.add_argument("--part-text", metavar="TEXT", action=PartText,
                    help="an expression in the lines of the --part just before it, dotted in the code")
     p.add_argument("--via", metavar="TEXT", help="why the tour goes to this step from the step before it (or from --from N)")
@@ -206,6 +210,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("spec", nargs="?", metavar="FILE:L1[-L2]|FILE:/TEXT/",
                    help="new location (on the working tree unless --ref; L1[-L2] or /TEXT/ with --diagram)")
     p.add_argument("--ref", metavar="GITREF", help="the new location is FILE at GITREF (needs FILE:L1[-L2])")
+    p.add_argument("--diff", metavar="GITREF", help="show the range against GITREF, '' to remove (a new location "
+                   "keeps the diff)")
+    p.add_argument("--diff-view", choices=[*DIFF_VIEWS, ""], metavar="inline|split|flip",
+                   help="the view of the diff, '' to remove")
     p.add_argument("--diagram", metavar="NAME", help="the new location is lines L1[-L2] of diagram NAME")
     p.add_argument("--note", metavar="TEXT", help="new note, - to read stdin, '' to remove")
     p.add_argument("--label", help="new label, '' to remove")
@@ -383,15 +391,45 @@ def focus_range(l1: int | None, l2: int | None, query: dict[str, Any] | None) ->
     return {"query": lua_query(query)} if query else [l1, l2]  # type: ignore[list-item]
 
 
+Blobs = dict[tuple[str, str], tuple[gitutil.Blob, list[str]]]
+
+
+def cached_blob(path: str, ref: str, blobs: Blobs | None, missing_ok: bool = False) -> tuple[gitutil.Blob, list[str]]:
+    """The blob of ``path`` at ``ref`` and its lines, read from git once per ``(file, ref)`` with ``blobs``.
+    A blob that is missing in the cache is read again without ``missing_ok``, so that it raises."""
+    if blobs is not None and (path, ref) in blobs:
+        blob, lines = blobs[(path, ref)]
+        if not blob.missing or missing_ok:
+            return blob, lines
+    blob = gitutil.blob_at(path, ref, missing_ok)
+    lines = text_lines(blob.text)
+    if blobs is not None:
+        blobs[(path, ref)] = (blob, lines)
+    return blob, lines
+
+
+def diff_base(path: str, ref: str, blobs: Blobs | None = None, commit: str | None = None) -> dict[str, Any]:
+    """Lua args of the base of a diff step: ``path`` at ``commit`` (default: ``ref``), shown as ``ref``.
+    A file that is not at the commit is an empty base with ``diff_missing``."""
+    blob, lines = cached_blob(path, commit or ref, blobs, missing_ok=True)
+    out: dict[str, Any] = {"diff_ref": ref, "diff_sha": blob.sha, "diff_rel": blob.rel, "diff_lines": lines}
+    if blob.missing:
+        out["diff_missing"] = True
+    return out
+
+
 def location(spec: str, ref: str | None, diagram_name: str | None = None,
-             blobs: dict[tuple[str, str], tuple[gitutil.Blob, list[str]]] | None = None) -> dict[str, Any]:
+             blobs: Blobs | None = None, diff: str | None = None) -> dict[str, Any]:
     """Lua args for a step location: ``FILE:L1[-L2]`` on the working tree or at ``ref``, or
     ``L1[-L2]`` of a diagram. A text range (``FILE:/TEXT/``) gives ``query`` (the Lua runtime finds
     the lines in the buffer) and ``resolved_from`` instead of ``l1`` and ``l2``. ``blobs`` (``apply``)
-    keeps the blob of each ``(file, ref)``, so that it is read from git once."""
+    keeps the blob of each ``(file, ref)``, so that it is read from git once. ``diff`` adds the base
+    of a diff step (``diff_base``)."""
     if diagram_name is not None:
         if ref is not None:
             raise NvtourError(EXIT_USAGE, "--ref and --diagram cannot be used together")
+        if diff is not None:
+            raise NvtourError(EXIT_USAGE, "--diff and --diagram cannot be used together")
         l1, l2, query = ranges.parse_range_or_query(spec)
         name = diagram.check_name(diagram_name)
         loc: dict[str, Any] = {"diagram": name, "file": diagram.buffer_name(name)}
@@ -403,14 +441,10 @@ def location(spec: str, ref: str | None, diagram_name: str | None = None,
     if ref is None:
         ranges.require_file(path)
     else:
-        if blobs is not None and (path, ref) in blobs:
-            blob, lines = blobs[(path, ref)]
-        else:
-            blob = gitutil.blob_at(path, ref)
-            lines = text_lines(blob.text)
-            if blobs is not None:
-                blobs[(path, ref)] = (blob, lines)
+        blob, lines = cached_blob(path, ref, blobs)
         loc.update(ref=ref, sha=blob.sha, rel=blob.rel, lines=lines)
+    if diff is not None:
+        loc.update(diff_base(path, diff, blobs))
     return loc
 
 
@@ -501,14 +535,26 @@ def _parts(value: Any) -> list[Any]:
     return value
 
 
+OLD_PART = "old:"  # the prefix of a part on the old side of a diff step
+
+
+def part_at(item: Any) -> str:
+    """The ``at`` of a part (a string or a table ``{ at, text }``)."""
+    return item["at"] if isinstance(item, dict) else item  # type: ignore[no-any-return]
+
+
 def part_args(parts: list[Any]) -> list[dict[str, Any]]:
-    """Lua args of the parts of a step: ``{l1, l2}`` or ``{query}``, with ``text`` and ``spec``."""
+    """Lua args of the parts of a step: ``{l1, l2}`` or ``{query}``, with ``text`` and ``spec``; a part
+    ``old:...`` has ``old`` (its lines are in the base of a diff step)."""
     out = []
     for item in parts:
         at, text = (item["at"], item.get("text")) if isinstance(item, dict) else (item, None)
-        l1, l2, query = ranges.parse_range_or_query(at)
+        old = at.startswith(OLD_PART)
+        l1, l2, query = ranges.parse_range_or_query(at[len(OLD_PART):] if old else at)
         arg: dict[str, Any] = {"query": lua_query(query)} if query else {"l1": l1, "l2": l2}
         arg["spec"] = at
+        if old:
+            arg["old"] = True
         if text:
             arg["text"] = text
         out.append(arg)
@@ -534,12 +580,35 @@ DIAGRAM_KEYS: dict[str, Any] = {
     "show": _boolean,
 }
 STEP_KEYS: dict[str, Any] = {
-    "at": _name, "ref": _name, "diagram": _name, "role": _choice(ROLES), "label": _string, "note": _string,
+    "at": _name, "ref": _name, "diff": _name, "diff_view": _choice(DIFF_VIEWS), "diagram": _name,
+    "role": _choice(ROLES), "label": _string, "note": _string,
     "expect": _one_or_more, "parts": _parts, "via": _string, "from": _integer(1), "suggest": _lines, "sheet": _string,
     "chapter": _name,
 }
 TOUR_TABLES = {"focus": (FOCUS_KEYS, ["file", "ranges"]), "diagram": (DIAGRAM_KEYS, ["name"]),
                "step": (STEP_KEYS, ["at"])}
+
+
+def diff_conflict(diff: bool, diagram: bool, suggest: bool, diff_view: bool, old_part: bool, name: Any) -> str | None:
+    """The first combination of the keys of a step that cannot be (``name(key)`` gives the name of a key
+    in the message: ``"diff"`` in a tour file, ``--diff`` for the CLI), or None."""
+    if diff and diagram:
+        return f"{name('diff')} and {name('diagram')} cannot be used together"
+    if diff and suggest:
+        return f"{name('diff')} and {name('suggest')} cannot be used together"
+    if diff_view and not (diff or suggest):
+        return f"{name('diff_view')} needs {name('diff')} or {name('suggest')}"
+    if old_part and not diff:
+        return f"a part {OLD_PART}... is in the old lines of a diff step: it needs {name('diff')}"
+    return None
+
+
+def key_name(key: str) -> str:
+    return f'"{key}"'
+
+
+def option_name(key: str) -> str:
+    return "--" + key.replace("_", "-")
 
 
 def tour_error(where: str, message: str) -> NvtourError:
@@ -609,6 +678,12 @@ def parse_tour(text: str) -> dict[str, Any]:
     for i, d in enumerate(tour["diagram"], 1):
         if d and ("source" in d) == ("file" in d):
             errors.append(entry_error("diagram", i, tour_error(f"diagram[{i}]", 'give one of "source" and "file"')))
+    for i, st in enumerate(tour["step"], 1):
+        old_part = any(part_at(p).startswith(OLD_PART) for p in st.get("parts") or [])
+        conflict = st and diff_conflict("diff" in st, "diagram" in st, bool(st.get("suggest")), "diff_view" in st,
+                                        old_part, key_name)
+        if conflict:
+            errors.append(entry_error("step", i, tour_error(f"step[{i}]", conflict)))
     if errors:
         raise combined_error(errors)
     return tour
@@ -687,11 +762,10 @@ def tour_focus(f: dict[str, Any]) -> dict[str, Any]:
     return req
 
 
-def tour_step(st: dict[str, Any], blobs: dict[tuple[str, str], tuple[gitutil.Blob, list[str]]],
-              sent: set[tuple[str, str]]) -> dict[str, Any]:
+def tour_step(st: dict[str, Any], blobs: Blobs, sent: set[tuple[str, str]]) -> dict[str, Any]:
     """Lua args of one ``[[step]]``. The lines of a git blob go with the first step on it only."""
-    req = location(st["at"], st.get("ref"), st.get("diagram"), blobs)
-    for key in ("role", "label", "note", "via", "suggest", "from"):
+    req = location(st["at"], st.get("ref"), st.get("diagram"), blobs, st.get("diff"))
+    for key in ("role", "label", "note", "via", "suggest", "from", "diff_view"):
         if key in st:
             req[key] = st[key]
     if st.get("expect"):
@@ -703,11 +777,14 @@ def tour_step(st: dict[str, Any], blobs: dict[tuple[str, str], tuple[gitutil.Blo
         req["sheet"] = link
     if "chapter" in st:
         req["chapter"] = st["chapter"]
-    if "sha" in req:  # last: a step that failed above is skipped, so the next step on the blob takes the lines
-        key = (req["sha"], req["file"])
-        if key in sent:
-            del req["lines"]
-        sent.add(key)
+    # Last: a step that failed above is skipped, so the next step on the blob takes the lines. The base
+    # of a diff step is a blob too: a step at that ref and a diff on it share the lines.
+    for sha, lines in (("sha", "lines"), ("diff_sha", "diff_lines")):
+        if sha in req:
+            key = (req[sha], req["file"])
+            if key in sent:
+                del req[lines]
+            sent.add(key)
     return req
 
 
@@ -738,7 +815,7 @@ def apply_request(args: argparse.Namespace, base: dict[str, Any]) -> dict[str, A
         # a diagram that fails keeps its name: Lua then skips the steps on it, the error is enough
         diagrams.append(collect(errors, "diagram", i, lambda d=d, i=i: scoped(f"diagram[{i}]", lambda: tour_diagram(d)),
                                 {"skip": True, "name": d["name"]}))
-    blobs: dict[tuple[str, str], tuple[gitutil.Blob, list[str]]] = {}
+    blobs: Blobs = {}
     sent: set[tuple[str, str]] = set()
     focus = [collect(errors, "focus", i, lambda f=f, i=i: scoped(f"focus[{i}]", lambda: tour_focus(f)), {"skip": True})
              for i, f in enumerate(tour["focus"], 1)]
@@ -750,8 +827,38 @@ def apply_request(args: argparse.Namespace, base: dict[str, Any]) -> dict[str, A
             "append": args.append or None, "check": args.check or None, "no_jump": args.no_jump or None}
 
 
-def build_request(args: argparse.Namespace, workspace: str) -> tuple[str, dict[str, Any]]:
-    """Translate parsed CLI arguments into a (command, Lua args) pair."""
+def edit_diff(args: argparse.Namespace, req: dict[str, Any], step_of: Any) -> None:
+    """The diff args of ``edit``: ``--diff REF`` reads the base for the new location or for the file of
+    the step; a new location without ``--diff`` reads the base of the diff that the step keeps (at its
+    commit), so that it is of the new file. ``step_of(n)`` asks nvim for the file, diagram and diff of
+    step ``n`` (None: no such step; nvim then reports it)."""
+    if args.diff == "":
+        req["diff_ref"] = ""
+        return
+    if args.diff is not None:
+        if args.diagram is not None:
+            raise NvtourError(EXIT_USAGE, "--diff and --diagram cannot be used together")
+        if args.spec:
+            req.update(diff_base(req["file"], args.diff))
+            return
+        st = step_of(args.n) if step_of else None
+        if st is None:
+            req["diff_ref"] = args.diff
+            return
+        if st.get("diagram"):
+            raise NvtourError(EXIT_USAGE, f"edit: --diff: step {args.n} is on a diagram")
+        req.update(diff_base(st["file"], args.diff))
+        return
+    if args.spec and args.diagram is None and step_of:
+        st = step_of(args.n)
+        diff = (st or {}).get("diff")
+        if diff:
+            req.update(diff_base(req["file"], diff["ref"], commit=diff["sha"]))
+
+
+def build_request(args: argparse.Namespace, workspace: str, step_of: Any = None) -> tuple[str, dict[str, Any]]:
+    """Translate parsed CLI arguments into a (command, Lua args) pair. ``step_of(n)`` (``edit`` with a
+    diff) asks nvim about step ``n``; see ``edit_diff``."""
     c = args.command
     base: dict[str, Any] = {"workspace": workspace}
     if c in ("step", "edit") and args.note == "-" and args.suggest == "-":
@@ -761,17 +868,29 @@ def build_request(args: argparse.Namespace, workspace: str) -> tuple[str, dict[s
         return "start", {**base, "title": args.title or None, "sheet": sheet,
                          "sheet_env": sheet_env() if sheet else None}
     if c == "step":
-        return "step", {**base, **location(args.spec, args.ref, args.diagram), "note": read_text_arg(args.note, "--note -"),
+        if args.diff == "":
+            raise NvtourError(EXIT_USAGE, "step: --diff needs a git ref")
+        suggest = read_text_arg(args.suggest, "--suggest -")
+        conflict = diff_conflict(args.diff is not None, args.diagram is not None, bool(suggest), args.diff_view is not None,
+                                 any(part_at(p).startswith(OLD_PART) for p in args.part or []), option_name)
+        if conflict:
+            raise NvtourError(EXIT_USAGE, f"step: {conflict}")
+        return "step", {**base, **location(args.spec, args.ref, args.diagram, diff=args.diff), "note": read_text_arg(args.note, "--note -"),
                         "label": args.label, "role": args.role, "expect": args.expect, "via": args.via,
                         "parts": part_args(args.part) if args.part else None,
-                        "suggest": read_text_arg(args.suggest, "--suggest -"), "from": args.from_, "at": args.at, "jump": args.jump or None, "no_jump": args.no_jump or None,
+                        "suggest": suggest, "from": args.from_, "at": args.at, "jump": args.jump or None, "no_jump": args.no_jump or None,
+                        "diff_view": args.diff_view,
                         "sheet": parse_sheet_link(args.sheet) if args.sheet is not None else None,
                         "sheet_env": sheet_env() if args.sheet else None}
     if c == "edit":
+        suggest = read_text_arg(args.suggest, "--suggest -")
+        conflict = diff_conflict(bool(args.diff), args.diagram is not None, bool(suggest), False, False, option_name)
+        if conflict:
+            raise NvtourError(EXIT_USAGE, f"edit: {conflict}")
         req: dict[str, Any] = {**base, "n": args.n, "note": read_text_arg(args.note, "--note -"), "label": args.label,
                                "role": args.role, "expect": args.expect, "via": args.via, "from": args.from_,
                                "parts": None if args.part is None else part_args([p for p in args.part if p != ""]),
-                               "suggest": read_text_arg(args.suggest, "--suggest -"),
+                               "suggest": suggest, "diff_view": args.diff_view,
                                "jump": args.jump or None,
                                "sheet": parse_sheet_link(args.sheet) if args.sheet is not None else None,
                                "sheet_env": sheet_env() if args.sheet else None}
@@ -781,6 +900,7 @@ def build_request(args: argparse.Namespace, workspace: str) -> tuple[str, dict[s
             raise NvtourError(EXIT_USAGE, "edit: --ref needs a location FILE:L1[-L2]")
         elif args.diagram is not None:
             raise NvtourError(EXIT_USAGE, "edit: --diagram needs a location L1[-L2]")
+        edit_diff(args, req, step_of)
         return "edit", req
     if c == "diagram":
         name = diagram.check_name(args.name)
@@ -891,11 +1011,30 @@ def fmt_focus(f: Mapping[str, Any], workspace: str, status: bool = False) -> str
     return f"focus: {display_path(f['file'], workspace)}{at} {rs} ({f['mode']}{note})"
 
 
-def format_step(res: Mapping[str, Any], workspace: str, prefix: str = "") -> str:
+def fmt_diff_stats(d: Mapping[str, Any]) -> str:
+    """``+A −D ~C``: the added, deleted and changed lines of a diff step."""
+    return f"+{d.get('added', 0)} −{d.get('deleted', 0)} ~{d.get('changed', 0)}"
+
+
+def fmt_diff(res: Mapping[str, Any], check: bool = False) -> str:
+    """``  Δ REF +A −D ~C`` at the end of the line of a diff step; ``--check`` adds ``old O1-O2``."""
+    d = res.get("diff")
+    if not d:
+        return ""
+    out = f"  Δ {d['ref']} {fmt_diff_stats(d)}"
+    if d.get("missing"):
+        out += " (new file)"
+    if check and d.get("o1") is not None:
+        out += f"  old {fmt_range(d['o1'], d['o2'])}" if d["o2"] >= d["o1"] else "  old none"
+    return out
+
+
+def format_step(res: Mapping[str, Any], workspace: str, prefix: str = "", check: bool = False) -> str:
     """``step N/T: file:L1-L2 [role] label`` and the first highlighted line, so the agent can check it."""
     label = f" {res['label']}" if res.get("label") else ""
     lost = "  (lost)" if res.get("lost") else ""
-    out = f"{prefix}step {res['n']}/{res['total']}: {fmt_loc(res, workspace)} [{res['role']}]{label}{fmt_sheet(res)}{lost}"
+    out = (f"{prefix}step {res['n']}/{res['total']}: {fmt_loc(res, workspace)} [{res['role']}]{label}{fmt_sheet(res)}"
+           f"{fmt_diff(res, check)}{lost}")
     if res.get("text") is not None:
         out += f"\n  {res['l1']}| {res['text']}"  # lets the agent see what it highlighted
     return out
@@ -906,7 +1045,7 @@ def format_apply(res: Mapping[str, Any], workspace: str) -> str:
     there is no summary but ``check: N steps ok``."""
     steps = res.get("steps") or []
     if res.get("check"):
-        out = [format_step(s, workspace, "ok ") for s in steps]
+        out = [format_step(s, workspace, "ok ", check=True) for s in steps]
         out.append(f"check: {len(steps)} step{'' if len(steps) == 1 else 's'} ok")
         return "\n".join(out)
     out = [format_step(s, workspace) for s in steps]
@@ -999,6 +1138,11 @@ def format_status(res: dict[str, Any], workspace: str) -> str:
         if s.get("suggest"):
             n = len(s["suggest"])
             out.append(f"       + suggested: {n} line{'' if n == 1 else 's'}")
+        d = s.get("diff")
+        if d:
+            new = ", new file" if d.get("missing") else ""
+            stats = f": {fmt_diff_stats(d)}" if d.get("o1") is not None else ""
+            out.append(f"       Δ diff @{d['ref']} ({d['sha'][:12]}{new}){stats}, view {d['view']} ({d['view_from']})")
     for c in res.get("chapters") or []:
         if not c.get("step"):
             out.append(f"  ## {c['name']} (pending: the next step added)")
@@ -1130,8 +1274,15 @@ def wait_for_marks(sock: str, timeout: float, seconds: float) -> None:
 
 def run_remote(args: argparse.Namespace, workspace: str, env: Mapping[str, str], sock: str | None = None) -> int:
     """Commands that talk to the selected nvim instance (``sock``: already chosen)."""
-    cmd, payload = build_request(args, workspace)
-    sock = sock or pick_socket(args, workspace, env)[0]
+    picked: list[str] = [sock] if sock else []
+
+    def step_of(n: int) -> dict[str, Any] | None:
+        if not picked:
+            picked.append(pick_socket(args, workspace, env)[0])
+        return rpc(picked[0], args.timeout, "step_base", {"n": n}).get("step")
+
+    cmd, payload = build_request(args, workspace, step_of)
+    sock = picked[0] if picked else pick_socket(args, workspace, env)[0]
     res = rpc(sock, args.timeout, cmd, payload)
     if cmd == "diagram":
         res["lines"] = payload["lines"]  # the agent picks step ranges from them

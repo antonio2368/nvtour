@@ -708,7 +708,8 @@ def test_the_examples_of_the_docs_parse():
         assert m, name
         tour = parse_tour(m.group(1))
         assert len(tour["step"]) == 3 and len(tour["focus"]) == 1 and len(tour["diagram"]) == 1, name
-        assert set().union(*tour["step"]) == set(STEP_KEYS), name  # every key of a step is shown
+        # every key of a step is shown; the keys of diff steps are documented with the views (later)
+        assert set().union(*tour["step"]) == set(STEP_KEYS) - {"diff", "diff_view"}, name
         assert ("ref" in tour["step"][1]) and ("diagram" in tour["step"][2]), name
         assert not any("ref" in s and "diagram" in s for s in tour["step"]), name
         assert tour["step"][2]["from"] == 1 and "from" not in tour["step"][0], name
