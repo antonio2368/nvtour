@@ -35,7 +35,7 @@ Neovim in parallel. You step through the tour with `]w` / `[w`.
 | 🔍 **Focus** | Folds or dims all code that is not related to the tour. |
 | 🔁 **Changes as a step** | `--diff GITREF` shows a range with its old code in the same step: the old lines above the new ones, a light tint, and the changed words marked. |
 | 🕰️ **Old code as a step** | `--ref GITREF` puts a step on a file as it is at a git ref, also a deleted file. |
-| ✏️ **Suggested fix** | `--suggest` shows the code that would replace a range, below it, with syntax colours. The file does not change. |
+| ✏️ **Suggested fix** | `--suggest` shows the code that would replace a range as a diff on the range: the lines that go are struck through, and the new lines are between them, with syntax colours. It has the `inline`, `split` and `flip` views of a diff step. The file does not change. |
 | 🔀 **Read-only diffs** | Shows a file against a git ref, another file or stdin. |
 | 🗺️ **Diagrams as steps** | Renders Mermaid or Graphviz to Unicode text above the code. Steps can point to its lines, and `<CR>` on a label opens the code. |
 | ✅ **Self-checking ranges** | `--expect TEXT` stops a wrong line number before it shows the wrong code. |
@@ -207,7 +207,7 @@ from = 1                             # optional: the link comes from step 1 (an 
 [[step]]
 at = "src/a.cpp:/it->second/-1+2"
 diff = "origin/master"               # optional: the range against the file at a git ref (not with diagram or suggest)
-diff_view = "inline"                 # optional: inline, split or flip (needs diff; default: chosen from the change)
+diff_view = "inline"                 # optional: inline, split or flip (needs diff or suggest; default: chosen from the change)
 role = "fix"
 label = "changed: copy first"
 note = "[The old code](a) used the iterator after `erase()`."
@@ -221,7 +221,7 @@ EOF
 - **The keys** of `[[focus]]`, `[[diagram]]` and `[[step]]` are the options of `focus`, `diagram` and `step`.
   `[[diagram]]` also takes `ascii`, `header` and `show` (`show = false` is `--no-show`), and needs one of
   `source` and `file`. A step must have `at`; a focus must have `file` and `ranges`. `ref` and `diagram` do
-  not go together on one step, and neither do `diff` and `diagram`, or `diff` and `suggest`. `diff_view` needs `diff`. `suggest` and `expect` take a string or a list. `parts` is a list of
+  not go together on one step, and neither do `diff` and `diagram`, or `diff` and `suggest`. `diff_view` needs `diff` or `suggest`. `suggest` and `expect` take a string or a list. `parts` is a list of
   ranges, each `L1[-L2]`, a text range or `{ at = "...", text = "..." }` (`--part AT --part-text TEXT`). A chapter is a key of the
   step (`chapter = "Name"`): there is no `[[chapter]]` table. The steps are added in the order of the file, so `at` is a location, not a number.
 - **Unknown keys** and wrong types are exit 2, and the message names the entry. The entries are numbered
@@ -425,8 +425,8 @@ index and the linked sheet step follow. Nothing scrolls, nothing flashes, and no
 
 **Peek at a step.** The note of a step that is not current is cut to one line. Press `<leader>wk` on a line
 of such a step to read all of it. A float opens at the cursor with the full content of the step: the `◇` line (file and version),
-the note with its `` `code` `` and `**bold**`, the suggested code with syntax colours in the `suggested`
-frame, and the `→ next` line. The border has the colour of the role, and the title shows `N/T label`.
+the note with its `` `code` `` and `**bold**`, the suggested change (a box titled `suggested +2 −1 ~1`, with the
+removed lines as `-` and the new lines as `+`, in syntax colours), and the `→ next` line. The border has the colour of the role, and the title shows `N/T label`.
 
 - The float closes when the cursor moves, when you leave the window or the buffer, with `<Esc>` or `q`,
   or when you press the key again. Only one float is open at a time.
@@ -515,7 +515,7 @@ the card hides it too. A hidden card keeps the side view, so the code stays clea
 the inline view.
 
 In the code, every step keeps its coloured line numbers. The current step also keeps its suggested code (the
-`suggested` frame and the struck-through lines) and the underlined `--expect` texts (the Watch list of the
+struck-through lines and the new lines between them) and the underlined `--expect` texts (the Watch list of the
 card), and gets a **range style**:
 
 | style | what it draws |
@@ -698,22 +698,36 @@ nvtour step src/cache.cpp:19-20 --role fix --label "update in place" --suggest -
 EOF
 ```
 
+The suggestion is drawn as a diff on the range, in the code itself. There is no frame:
+
 ```
-19 ▎     r̶e̶f̶r̶e̶s̶h̶(̶k̶e̶y̶)̶;̶                 ← the lines that the suggestion replaces: struck through
-20 ▎     r̶e̶t̶u̶r̶n̶ ̶i̶t̶-̶>̶s̶e̶c̶o̶n̶d̶.̶v̶a̶l̶u̶e̶;̶
-   ▎ ╭ suggested ─────────────────────────────╮
-   ▎ │ +   it->second.expires_at += ttl;        │  ← the new code, in the column of the old code
-   ▎ │ +   return it->second.value;             │
-   ▎ ╰──────────────────────────────────────────╯
+-▎ 19         r̶e̶f̶r̶e̶s̶h̶(̶k̶e̶y̶)̶;̶                       ← a line that the suggestion removes: struck through, with a tint
++▎            it->second.expires_at += ttl;          ← a new line: between the real lines, no line number
+ ▎ 20         return it->second.value;               ← a line that stays: as it is
 ```
 
-- **Only virtual lines.** The file and the buffer do not change.
-- **Syntax colours** come from treesitter, in the language of the file. Without a parser the code is plain.
-- **The indentation** is the indentation of the file. Up to 4 cells of it go, so the new code is in the
-  column of the code that it replaces. A line wider than the window is cut with `…`.
-- **The other steps** show only one line: `╶─ suggested: 2 lines`.
-- `edit N --suggest TEXT|-` changes it, `--suggest ''` removes it. Only one of `--note` and `--suggest` can
-  read stdin.
+- **Only virtual lines.** The file and the buffer do not change. The new lines are not in the file, so they
+  have no line number.
+- **Which lines.** `--suggest` replaces the whole range, so give all the new lines, also the ones that do not
+  change. nvtour compares them with the real lines. A line that is the same shows as it is. A line that goes
+  is struck through (from its first character), with the delete tint and a `-` sign. A new line is a virtual
+  line with the add tint and a `+` sign, right after the real lines that it replaces (new lines at the end of
+  the range are below it). When a new line is much like a real line, it has a `~` sign, and the changed words
+  are marked on both lines. Syntax colours come from treesitter, in the language of the file. Without a parser
+  the code is plain. A line wider than the window is cut with `…`.
+- **The other steps** show only one line: `╶─ suggested: +2 −1 ~1` (the added, deleted and changed lines).
+  The card has `suggested change · +2 −1 ~1`, and `nvtour status` shows `+ suggested: 2 lines, +2 −1 ~1, view
+  inline (auto)` (`suggested` in `--json`).
+- **Views.** A suggestion has the views of a [diff step](#changes-as-a-step---diff). `inline` is the picture
+  above. In `split` (the choice for a block that is rewritten) the tour window keeps the real code, and a window
+  on its **right** shows the proposed file, with its new lines tinted and aligned with the real lines. In `flip`
+  the tour window has only the marks on the real lines, and `<leader>wf` swaps it to the proposed file and
+  back (the winbar shows `(suggested)`). Set the view with `--diff-view inline|split|flip` (`diff_view` in a
+  tour file), `vim.g.nvtour_diff_view` or the key `<leader>wd`. The file does not change in any view: the
+  proposed file is a scratch buffer `nvtour://suggest/N/src/cache.cpp`.
+- **Edits.** The diff is made again when you edit the file, so it follows your changes.
+- `edit N --suggest TEXT|-` changes it, `--suggest ''` removes it (with its view). Only one of `--note` and
+  `--suggest` can read stdin.
 - For a change that is larger than one range, use `nvtour diff`.
 
 ### Changes as a step (`--diff`)
@@ -800,7 +814,7 @@ note = "[The old check](a) did not look at the expiry. [The new one](b) does."
 - **Edits.** The diff is made again when you edit the file, so the marks follow your changes.
 - **Change a step:** `edit N --diff GITREF`, `edit N --diff ''` (no diff) and `edit N --diff-view ''`. A new
   location keeps the diff, against the same commit.
-- `--diff` does not go with `--diagram` or `--suggest` (exit 2). `--diff-view` needs `--diff`.
+- `--diff` does not go with `--diagram` or `--suggest` (exit 2). `--diff-view` needs `--diff` or `--suggest`.
 - **Tint off:** `vim.g.nvtour_diff_bg = false` leaves out the tints. The signs and the changed words stay.
 - **When to use `--ref` steps instead:** for code that moved to another file, for a deleted file, or for a
   long old block whose behaviour needs a note of its own (see [Old code as a step](#old-code-as-a-step)).
@@ -897,7 +911,7 @@ nvtour step src/cache.cpp:31-38 --label "load from the store" --via 'a miss call
 | command | what it does |
 |---|---|
 | `start [TITLE] [--sheet SHEET]` | start a new tour (keeps an open panel); `--sheet`: the sheet of the tour |
-| `step FILE:L1[-L2]\|FILE:/TEXT/ [--ref GITREF] [--diff GITREF [--diff-view VIEW]] [--note TEXT\|-] [--label] [--role] [--expect TEXT]... [--part AT [--part-text TEXT]]... [--via TEXT] [--from N] [--suggest TEXT\|-] [--at N] [--sheet SHEET#STEP] [--jump\|--no-jump]` | add a step (`--ref`: on the file at that git ref; `--diff`: the range with its old code at that ref, `--diff-view inline\|split\|flip`: its view; `--via`: why the tour goes there from the step before, or from step `--from N`; `--suggest`: the code that would replace the range; `--sheet`: show that step of a [sheet](#sheets) when the step becomes current) |
+| `step FILE:L1[-L2]\|FILE:/TEXT/ [--ref GITREF] [--diff GITREF] [--diff-view VIEW] [--note TEXT\|-] [--label] [--role] [--expect TEXT]... [--part AT [--part-text TEXT]]... [--via TEXT] [--from N] [--suggest TEXT\|-] [--at N] [--sheet SHEET#STEP] [--jump\|--no-jump]` | add a step (`--ref`: on the file at that git ref; `--diff`: the range with its old code at that ref, `--diff-view inline\|split\|flip`: the view of a diff or a suggestion; `--via`: why the tour goes there from the step before, or from step `--from N`; `--suggest`: the code that would replace the range, drawn as a diff; `--sheet`: show that step of a [sheet](#sheets) when the step becomes current) |
 | `edit N [FILE:L1[-L2]\|FILE:/TEXT/ [--ref GITREF]] [--diff GITREF] [--diff-view VIEW] [--note] [--label] [--role] [--expect] [--part [--part-text]] [--via] [--from N] [--suggest] [--sheet SHEET#STEP] [--jump]` | change a step (`''` removes a label, note, link text, suggestion, sheet link, diff, diff view or the `--expect` texts; a new `--expect` list replaces the old one; `--from 0` links from the step before again; a new location without `--ref` is on the working tree) |
 | `step L1[-L2] --diagram NAME [...]`, `edit N L1[-L2] --diagram NAME` | a step on lines of a diagram |
 | `remove N` | remove a step |
@@ -950,8 +964,8 @@ is skipped. The tour keys are set when a tour starts and removed by `clear`. The
 | `<leader>wv` | switch between the inline view and the [side view](#side-view) |
 | `<leader>ws` | hide / show the step card of the side view (turns the side view on) |
 | `<leader>wr` | next range style of the side view (turns the side view on) |
-| `<leader>wd` | next view of the current [diff step](#changes-as-a-step---diff): `inline`, `split`, `flip` |
-| `<leader>wf` | flip the tour window of the current [diff step](#changes-as-a-step---diff) to its old code and back |
+| `<leader>wd` | next view of the current [diff step](#changes-as-a-step---diff) or [suggestion](#suggested-fix): `inline`, `split`, `flip` |
+| `<leader>wf` | flip the tour window of the current [diff step](#changes-as-a-step---diff) to its old code, or of a [suggestion](#suggested-fix) to the proposed file, and back |
 | `<leader>wa` | turn the [animation](#animation) of jumps on or off |
 | `]r` / `[r` | focus the next / previous [part](#parts) of the current step (after the last one: no focus) |
 | `<leader>wm` / `<leader>wM` | mark the cursor line or the selection for the agent / the same, then ask for a comment (see [Marks](#marks)); normal and visual mode; always installed, also without a tour |
@@ -1011,8 +1025,8 @@ vim.g.nvtour_note_style = "band"              -- a background band instead of th
 vim.g.nvtour_note_width = 160                 -- wrap notes at most this many cells wide (default: the window width)
 vim.g.nvtour_view = "inline"                  -- notes in the code instead of the step card on the left (default "side")
 vim.g.nvtour_range_style = "rules+spotlight"  -- how the side view marks the range (default "rules")
-vim.g.nvtour_diff_view = "inline"             -- the view of diff steps: "inline" | "split" | "flip" (default "auto": chosen from the change)
-vim.g.nvtour_diff_bg = false                  -- no tint on the changed lines of a diff step (default true; signs and changed words stay)
+vim.g.nvtour_diff_view = "inline"             -- the view of diff steps and suggestions: "inline" | "split" | "flip" (default "auto": chosen from the change)
+vim.g.nvtour_diff_bg = false                  -- no tint on the changed lines of a diff step or a suggestion (default true; signs and changed words stay)
 vim.g.nvtour_sheet_cmd = "sheet"              -- the command for steps with --sheet (default "sheet")
 ```
 
@@ -1028,7 +1042,7 @@ vim.g.nvtour_sheet_cmd = "sheet"              -- the command for steps with --sh
 <br>
 
 Each role takes its accent colour from the colorscheme (see [Roles](#roles)). The range has no background,
-so syntax highlighting stays intact. Only the changed lines of a diff step get a light tint.
+so syntax highlighting stays intact. Only the changed lines of a diff step or a suggestion get a light tint.
 
 In the names below, `{...}` is one of `Fault`, `Flow`, `Fix`, `Context`, `Info`.
 
@@ -1044,8 +1058,8 @@ In the names below, `{...}` is one of `Fault`, `Flow`, `Fix`, `Context`, `Info`.
 | `NvtourDiffAddText`, `NvtourDiffDeleteText` | the changed words in them |
 | `NvtourDiffSignAdd`, `NvtourDiffSignDelete`, `NvtourDiffSignChange` | the `+`, `-` and `~` signs |
 | `NvtourDiffOldNr` | the numbers of the old lines |
-| `NvtourDiffFiller` | for the `split` view (not used yet) |
-| `NvtourStrike`, `NvtourSuggest` | the lines that a suggestion replaces, suggested code without a syntax group |
+| `NvtourDiffFiller` | the `╱` filler lines of the `split` view |
+| `NvtourStrike`, `NvtourSuggest` | the lines that a suggestion replaces (strikethrough), code without a syntax group |
 | `NvtourNote`, `NvtourNoteCode`, `NvtourNoteBold` | the note of the current step |
 | `NvtourNoteCollapsed` | one-line note of the other steps |
 | `NvtourNoteBorder` | note border |
@@ -1080,7 +1094,7 @@ vim.api.nvim_create_autocmd("User", {
 | code | meaning |
 |:---:|---|
 | `0` | ok |
-| `2` | usage error (also a bad tour file, an unknown key in it, a range with `focus --steps`, or a bad combination of `--diff` with `--diagram`, `--suggest` or `--diff-view`) |
+| `2` | usage error (also a bad tour file, an unknown key in it, a range with `focus --steps`, or a bad combination of `--diff` with `--diagram` or `--suggest`, or `--diff-view` without `--diff` or `--suggest`) |
 | `3` | no unique matching nvim, or no nvim with that ID (table of live instances with their IDs on stderr) |
 | `4` | no live nvim at all, or the `--socket` path does not exist |
 | `5` | RPC failure or timeout; `waiting for input` means nvim is at a prompt and nothing ran |

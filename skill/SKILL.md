@@ -194,8 +194,9 @@ Use this when the user asks about code ("this", "here", "this chunk") but gives 
 
 ## Suggested fix
 
-- A `fix` step with a concrete change gives `--suggest`: the code that would replace the range. nvim shows it below the range, with syntax colours, and strikes through the old lines.
-- `--suggest` replaces the whole range: give all the new lines for it, not only the changed line. To delete a line, leave it out. Use the indentation of the file.
+- A `fix` step with a concrete change gives `--suggest`: the code that would replace the range. nvim shows it as a diff on the range, with syntax colours: the lines that go are struck through, and the new lines are between them (no frame).
+- `--suggest` still replaces the whole range: give all the new lines for it, not only the changed line. The lines of the range that you keep show as they are, unchanged. To delete a line, leave it out. Use the indentation of the file.
+- `diff_view` works for a suggestion too: leave it unset, as for a diff step (the user has `<leader>wd` and `<leader>wf`).
 - In a tour file, write the code in a literal string (`'''`): it keeps backslashes and quotes as they are. On a single `step`, `--suggest -` reads a heredoc; only one of `--note -` and `--suggest -` can read stdin, so give the note inline then.
 
   ```
@@ -210,7 +211,7 @@ Use this when the user asks about code ("this", "here", "this chunk") but gives 
   '''
   ```
 
-- `nvtour edit N --suggest ''` removes it.
+- `nvtour edit N --suggest ''` removes it (and its `diff_view`).
 
 ## Diagrams
 

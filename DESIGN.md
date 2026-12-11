@@ -178,7 +178,7 @@ nvtour where
 nvtour marks [--wait SECONDS] [--clear]
 nvtour open FILE[:LINE[-END][:COL]] [--flash SECONDS]
 nvtour start [TITLE] [--sheet SHEET]
-nvtour step FILE:L1[-L2] | FILE:/TEXT/... [--ref GITREF] [--diff GITREF [--diff-view inline|split|flip]]
+nvtour step FILE:L1[-L2] | FILE:/TEXT/... [--ref GITREF] [--diff GITREF] [--diff-view inline|split|flip]
             [--note TEXT | --note -] [--label TEXT] [--role ROLE]
             [--expect TEXT]... [--part AT [--part-text TEXT]]... [--via TEXT] [--from N]
             [--suggest TEXT | --suggest -] [--at N]
@@ -309,17 +309,20 @@ msgpack) and `resolved_from` instead of `l1` and `l2`.
   against the file at that ref, the old and the new code in one step (§6, "Diff steps"); `--diff-view
   inline|split|flip` sets its view (default: chosen from the shape of the change). The output then has
   `  Δ GITREF +A −D ~C` at the end of the line of the step (`(new file)` after it when the file is not at the
-  ref). `--diff` with `--diagram` or `--suggest`, `--diff-view` without `--diff` (or `--suggest`), a bad view
+  ref). `--diff` with `--diagram` or `--suggest`, `--diff-view` without `--diff` or `--suggest`, a bad view
   and a part `old:...` without `--diff` are exit 2; an unknown ref, and a `--ref` that is the same commit as
   the `--diff`, are exit 6. `--diff ''` on `step` is exit 2. `--suggest TEXT|-` is the
-  code that would replace the range (§6, "Suggested code"); `--note -` and `--suggest -` together
+  code that would replace the range (§6, "Suggested code"): it is shown as a diff on the lines of the range,
+  and `--diff-view` sets its view too. `--note -` and `--suggest -` together
   is exit 2 (only one can read stdin). `--sheet SHEET#STEP` links the step to a step of a `sheet`
   canvas (§6, "Sheet link"); the output then ends with `  ↔ sheet SHEET#STEP`.
 - **edit / remove** — change or delete step N; all steps are renumbered and rendered again. A new
   location replaces the old one completely: `FILE:L1[-L2]` alone puts the step on the working tree,
   `FILE:L1[-L2] --ref GITREF` on that ref. `--ref` without a location is a usage error (exit 2).
   `edit --diff GITREF` adds or changes the diff of the step (no location is needed: the file of the step is
-  used), `--diff ''` removes it, and `--diff-view ''` removes the view of the step. A new location keeps the
+  used), `--diff ''` removes it, and `--diff-view ''` removes the view of the step. `--diff ''` and `--suggest ''`
+  also remove the view of the step (unless the same call has `--diff-view`), because the view has no meaning
+  without them; `--suggest ''` also drops the proposed file of the suggestion (§6, "Suggested code"). A new location keeps the
   diff: the CLI reads the base again for the new file, at the commit of the diff. To know the file and the
   diff of the step, `edit` first asks nvim (`step_base`, one more RPC call; §12 rule 5).
   `edit --sheet SHEET#STEP` changes the sheet link, `--sheet ''` removes it. Links stay with their
@@ -351,9 +354,12 @@ msgpack) and `resolved_from` instead of `l1` and `l2`.
   A diff step has the line `Δ diff @REF (sha12[, new file]): +A −D ~C, view VIEW (FROM)` below it (no stats when
   the step is lost); `--json` has `diff` (`ref`, `sha`, `missing`, `o1`, `o2`, `added`, `deleted`, `changed`,
   `view`, `view_from`) and `diff_view` (the key of the step) per step. The `diff` object is in the result of `step`,
-  `edit`, `goto` and the other step commands too. `split` (`{ win, step }`; the line `split: open (win W)`) is there
-  while the old window of a split view is open, and `flipped` (the line `flip: old code @REF`) while the current step
-  is flipped (§6, "Diff steps: the split view" and "Diff steps: flip").
+  `edit`, `goto` and the other step commands too. A step with a suggestion has the line
+  `+ suggested: N lines, +A −D ~C, view VIEW (FROM)` (no stats when the step has no lines, for example when it is
+  lost), and `--json` has `suggest` (the lines) and `suggested` (`added`, `deleted`, `changed`, `view`, `view_from`;
+  the three counts are absent then) per step and in the result of `step`, `edit`, `goto`. `split` (`{ win, step }`; the line `split: open (win W)`) is there
+  while the extra window of a split view is open, and `flipped` (the line `flip: old code @REF`, or
+  `flip: suggested code`) while the current step is flipped (§6, "Diff steps: the split view" and "Diff steps: flip").
   Steps follow the edits of the user (§6, "Steps follow edits"): the lines are the current ones, a
   step that moved shows `(was L1-L2)`, a step whose lines were deleted shows `(lost: reason)`, and
   `modified: a.cpp, b.cpp` lists the files whose buffer differs from disk (`modified_files` and
@@ -421,8 +427,9 @@ M.state = {
   refs = { [sha .. ":" .. file] = { buf, file, rel, ref, sha, lines } },  -- ref step buffers, and the base lines of diff steps
   dv_cache = { [bufnr] = { tick, by = { [base key] = hunks }, lines } },  -- the diffs of a buffer (§6, "Diff steps")
   dv_override = {},  -- weak keys: [step] = the diff view that the user chose with the key; cleared with the tour
+  dv_sg = {},  -- weak keys: [step] = { tick, l1, l2, suggest, old, lines, hunks, buf, syntax }: the proposed file of a suggestion (§6, "Suggested code")
   ns_dv = nvim_create_namespace("nvtour_dv"),  -- the marks and fillers of the split view (§6, "Diff steps: the split view")
-  dv_split = nil,  -- { win, tour_win, step, buf, new_buf, side, group, expect, anchors, cursor }: the old window of the split view
+  dv_split = nil,  -- { win, tour_win, step, buf, new_buf, side, real, group, expect, anchors, cursor }: the extra window of the split view
   dv_flip = nil,  -- { step, win, shadow }: the tour window shows the old code of the step (§6, "Diff steps: flip")
   ns_diagram = nvim_create_namespace("nvtour_diagram"),  -- the colours of diagram lines and links
   diagrams = { [name] = { name, file, buf, lines, header, links = { { text, file, l1, l2 } } } },  -- §10
@@ -481,7 +488,8 @@ goes to the last start before the current step: inside a chapter, not at its fir
 start of the chapter (as `[[` goes to the start of the section); at the first step of a chapter it is the
 chapter before. At the end they answer `already in the last chapter` / `already at the first chapter`;
 with no chapter, `no chapters` (exit 6 in the result, a warning for a key).
-`suggest` is a list of lines (nil when there is no suggestion).
+`suggest` is a list of lines (nil when there is no suggestion). The proposed file of a suggestion is not in the
+step: it is in `S.dv_sg[step]` (§6, "Suggested code").
 `diff` is `{ ref, sha, key, missing }` for a diff step (§6, "Diff steps"), else nil: the base of its old side,
 which is not `ref` and `sha` (those are the buffer of the step). `diff_view` is the view that the author gave
 (`inline`, `split` or `flip`), else nil. `dv_tick` is the `changedtick` of the buffer when the step was drawn.
@@ -759,6 +767,16 @@ block that needs a note of its own.
 The `split` view shows the old code in a window on the left of the tour window (see "Diff steps: the split
 view"). The flip key swaps the tour window to the old code (see "Diff steps: flip").
 
+**One engine for two kinds of step.** A suggestion (`--suggest`, "Suggested code") is a diff too, with the
+sides swapped: the real side is the old side. `dv.sides(step)` gives the two sides of a step as `{ hunks, old,
+new, real, l1, l2, wide }` (lists of lines; `real` is `"new"` for a diff step and `"old"` for a suggestion;
+`l1..l2` is the range on the new side), or nil when the step has neither a diff nor a suggestion, or no lines (lost,
+or its buffer is not loaded). `dv.has(step)` is true
+for a step with a diff or a suggestion. The ranges, the items, the stats, the layout, the views, the split
+window, the alignment, the flip, the peek and the card are the same code for both. This section is about a
+diff step; "Suggested code" says where a suggestion is different. `real` is the switch in the drawing
+code (`L.real`).
+
 **Model.**
 - **New side:** the buffer of the step: the working tree, or the blob of `ref` when the step has `ref` too.
 - **Old side:** the file of the step at the base commit. The base is `step.diff = { ref, sha, key, missing }`,
@@ -774,10 +792,12 @@ view"). The flip key swaps the tour window to the old code (see "Diff steps: fli
   same commit as its `diff` is exit 6: `the step is at REF itself`.
 - **Not together:** `diff` with `diagram` or with `suggest` (exit 2: `--diff and --diagram cannot be used
   together`; in a tour file `"diff" and "diagram" cannot be used together`), and `diff_view` without `diff`
-  or `suggest` (a view of a suggestion has no effect yet). A part `old:...` needs `diff` (exit 2).
+  or `suggest`. A part `old:...` needs `diff` (exit 2).
 
-**Hunks.** `dv.hunks(old, new)` is `vim.text.diff` (`vim.diff` in nvim 0.10) with `result_type = "indices"`,
-`linematch = 60` and `algorithm = "histogram"`, over the whole file. A hunk is `{ sa, ca, sb, cb }`: its old
+**Hunks.** `dv.hunks(old, new, at)` is `vim.text.diff` (`vim.diff` in nvim 0.10) with `result_type = "indices"`,
+`linematch = 60` and `algorithm = "histogram"`, over the whole file. With `at`, the two lists are lines of the
+whole files that start after line `at` (the same lines come before and after them), and the hunks are numbered
+as in the whole files: a suggestion diffs the range only. A hunk is `{ sa, ca, sb, cb }`: its old
 lines `sa..sa+ca-1` and its new lines `sb..sb+cb-1`. When a count is 0, vim gives the line before the
 change; `h.a` and `h.b` are the first old and new line, which is the line after it then. `dv.map(hunks, l, back)`
 maps a line from the new side to the old side (with `back`, the other way): the same line when it is not in a
@@ -785,11 +805,12 @@ change, else the first line of the change on the other side. `anim.map_line` use
 mapping function. The functions are in one table `dv` (the main chunk has at most 200 local variables), and
 `M._dv_range`, `M._dv_map`, `M._dv_words` and `M._dv_auto` are for the tests.
 
-**The range of a step** (`dv.range(hunks, l1, l2, old, new)`):
+**The range of a step** (`dv.range(hunks, l1, l2, old, new, wide)`):
 - A hunk is in the step when it has a new line in `l1..l2`, or when it is a pure deletion (`cb = 0`) after
   new line `sb` with `l1 <= sb < l2`: it is between two lines of the range.
 - **Edge rule.** A deletion directly above `l1` (`sb = l1 - 1`) or directly below `l2` (`sb = l2`) is not in the
-  step. To show a deleted block, the range goes from the line above it to the line below it.
+  step. To show a deleted block, the range goes from the line above it to the line below it. With `wide` (a
+  suggestion) every hunk is in the step and there is no edge rule: the range of its diff is the proposed lines.
 - The old range `o1..o2` is the old line of `l1` to the old line of `l2`, made longer to hold every old
   line of each hunk in the step (`o2 = o1 - 1`: no old lines).
 - A hunk with new lines in and out of the range is **cut**. The step shows all its old lines, and
@@ -849,7 +870,7 @@ both (`view split (auto)`).
 [inline|split|flip|auto]` run `H.diff_view`. Without a mode it goes to the next view after the one the step has
 now (`inline` → `split` → `flip` → `inline`). `auto` removes the choice of the user. It redraws the steps
 (`side.refresh`, which scrolls the current step into view) and returns `{ ok, view, view_from, message = "nvtour:
-diff view VIEW" }`. The current step must be a diff step (else exit 6, `nvtour: not a diff step`), and a new
+diff view VIEW" }`. The current step must be a diff step or have a suggestion (else exit 6, `nvtour: not a diff step`), and a new
 file takes only `inline` or `auto` (exit 6, `nvtour: a new file has only the inline view`). A bad mode is exit
 2. The CLI has no command for it: the author sets `diff_view` on the step.
 
@@ -911,23 +932,25 @@ new diff (in the 150 ms debounce of "Steps follow edits"). `status` and the step
   `spotlight` styles) they are an extmark of their own. The other blocks have one extmark each on their anchor row.
 - **Views.** `dv.draw_mode(view)` is the one place that maps a view to a drawing: `flip` and `split` have the marks on
   the new lines and no old lines in the tour window (the `split` view has its old lines in a window of its own), and
-  `inline` has both.
+  `inline` has both. (A suggestion has the marks on its real lines and no new lines in `flip` and `split`.)
 - **Parts and expect on old lines.** The tag `  (a)` of a part that starts on a virtual line is at the end of the
   line, after the code and before the padding. Each occurrence of the `text` of an old part has `NvtourPartText`,
   each `--expect` text `NvtourMark<Role>`, and the focus dims the old text that no focused part has with
   `NvtourDim` (the same rule as for real lines). An old part on an old line that is unchanged is drawn on the new
   row that it maps to. `part.jump` to an old part on a virtual line puts the cursor on the anchor row of its block.
 - **Other steps.** The inline view has one collapsed line below `l2`, `╶─ diff @REF: +3 −2 ~1`
-  (`NvtourNoteCollapsed`, in the frame or the band, as `suggested: N lines`). The side view has the line numbers only.
+  (`NvtourNoteCollapsed`, in the frame or the band). The side view has the line numbers only.
   No tint, sign or old line.
 - **Peek.** After the note, a box (`peek.box`) with the title ` diff @REF +3 −2 ~1 `: for each block the old lines
   as `- ` and then the new lines as `+ `, with their syntax colours, tints and word spans, and `⋯` between blocks.
-  There are no context lines. The common indentation is taken away, as in the suggested code. `peek.open` also
+  There are no context lines. The common indentation is taken away. `peek.open` also
   takes a list of groups for a chunk: one extmark per group, the later groups with a higher priority (150, 151, ...), so the
   syntax colour and the tint both show.
 - **Card, winbar, panel.** The card (`dv.card`), after the version lines: `diff against REF · sha12 · +3 −2 ~1`
   (`· new file` instead of the stats), then `view VIEW (FROM)` and the installed keys (`<leader>wd view`, `<leader>wf flip`); while it is flipped, a third
-  line `old code @REF · <leader>wf new code`. The winbar has ` Δ REF` after the role (and after the `@ref` of a step at a ref), and ` (old)` after it in a flipped window. The panel has a muted ` Δ` (`NvtourVia`) after the range.
+  line `old code @REF · <leader>wf new code`. The winbar has ` Δ REF` after the role (and after the `@ref` of a step at a ref), and ` (old)` after it in a flipped window. The panel has a muted ` Δ` (`NvtourVia`) after the range. A suggestion has the line
+  `suggested change · +3 −2 ~1` instead of the diff line, and the same `view` line; flipped, the third line is `suggested code ·
+  <leader>wf real code`. Its winbar has ` (suggested)` in a flipped window, no ` Δ`, and the panel has no ` Δ`.
 - **Highlight groups** (`default = true`; the accents are the foreground of `Added`, `Removed` and `Changed`, else of
   `DiagnosticOk`, `DiagnosticError` and `DiagnosticWarn`, mixed over the `Normal` background): `NvtourDiffAdd` and
   `NvtourDiffDelete` (background, 12 %), `NvtourDiffAddText` and `NvtourDiffDeleteText` (background, 30 %),
@@ -947,18 +970,27 @@ line is next to the new line that goes with it. The tour window keeps the new co
 view (tints, changed words, `+`/`~` signs) and has no old virtual lines: `dv.draw_mode("split")` is `split`, and
 only `inline` puts the old lines above the new ones.
 
+A suggestion in the `split` view uses the same code with the sides swapped ("Suggested code"): the tour window
+keeps the real buffer (its old side), and the extra window is on the **right** of it and shows the proposed
+file (its new side). In this section "the old window" is the extra window of a diff step; for a suggestion it
+is the window of the proposed file, and the points that differ are named.
+
 **One function decides.** `dv.split_sync(opts)` compares what the current step needs (`dv.split_want`: `{ step,
-tour_win, ref, side }`, with `side = "left"`) with what there is (`S.dv_split`). It opens the window, uses it again,
+tour_win, ref, side }`, with `side = "left"`; a suggestion has no `ref` and `side = "right"`) with what there is (`S.dv_split`). It opens the window, uses it again,
 moves it or closes it, then draws it, aligns it and syncs its view. No other place opens or closes the window.
 It runs at the end of `make_current` (twice: first with `early`, which only makes the window, so the tour window has
 its final width when the step is drawn; then in full), at the end of `jump`, in `side.refresh` (so after `view`,
 `range_style` and `diff_view`), after an edit that made the steps stale (the diff changed), on `WinResized` and in
-`balance_side_diagram`. `reset` (`clear`, `start`) calls `dv.split_close`. Which buffer is old, which is new and
-which side gets the window are arguments of `dv.split_open(buf, tw, side, ref)` and of `dv.split_want`, so a later
-split view of another kind can use the same code.
+`balance_side_diagram`. `reset` (`clear`, `start`) calls `dv.split_close`. Which buffer goes in the extra window and
+which side gets the window are arguments of `dv.split_open(buf, tw, side, title)` and of `dv.split_want`, so a suggestion uses the same code
+(its buffer is `dv.sg_buf(step)`, see "Suggested code").
 
-`S.dv_split = { win, tour_win, step, buf, new_buf, side, group, expect, anchors, cursor }`. `buf` is the buffer of
-the old side, `new_buf` the buffer of the tour window, `group` the autocmd group.
+`S.dv_split = { win, tour_win, step, buf, new_buf, side, real, group, expect, anchors, cursor }`. `buf` is the buffer of
+the extra window (the old side of a diff step, the proposed file of a suggestion), `new_buf` the buffer of the tour
+window, `real` is `"new"` when the tour window has the new side (a diff step, `side = "left"`) and `"old"` when it
+has the old side (a suggestion, `side = "right"`), `group` the autocmd group. `dv.ends(st)` gives the window and the
+buffer of the new side and then of the old side, from `real`; the alignment, the sync, the cursor line and the folds
+use it, so they do not care which side is real.
 
 **The window.** `nvim_open_win(buf, false, { split = "left", win = tour_win, width = floor(tour width / 2),
 noautocmd = true })`: the focus stays in the tour window, and `BufWinEnter` does not draw the steps of the buffer
@@ -969,8 +1001,8 @@ for it. It has `w:nvtour_diff_old = true`. `dv.split_options` sets its options a
 - `cursorline`, `scrollbind` and `cursorbind` are off: nvtour marks the cursor line and syncs the views itself;
 - `smoothscroll` is on, **only in this window**. The view of the old window can start inside a wrapped line
   (`skipcol`), so `dv.place` can put any line on any row. The tour window keeps the options of the user;
-- `winbar` is ` old @REF` (`NvtourVia`) when the tour window has a winbar, else empty: both windows have one or
-  neither, so their rows line up.
+- `winbar` is ` old @REF` (`NvtourVia`; ` suggested` for a suggestion, `dv.split_title`) when the tour window has a
+  winbar, else empty: both windows have one or neither, so their rows line up.
 
 Another step with the split view uses the same window (`buffer N` with `noautocmd keepalt keepjumps` when its
 base is another buffer). When the tour window is another window, or in another tab, the old window closes and
@@ -999,10 +1031,24 @@ usual marks in `ns_steps`, and the fillers in `ns_dv`. On the old window (`dv.sp
   line of the tour window maps to (`dv.split_cursor`, on `CursorMoved` in the tour window). The cursor of the old
   window does not move: that would scroll it.
 
+For a suggestion the marks of the extra window are the ones of the new side (`dv.new_marks` with `sign`): on each
+new line of a block the add tint, the changed words of a pair (`NvtourDiffAddText`) and `+` or `~` as a sign of
+its own (`NvtourDiffSignAdd`, `NvtourDiffSignChange`). The top rule is `── suggested · L1-L2 ───` (the range in
+the proposed file). The tour window has the marks of its real lines (`NvtourStrike`, the delete tint, the words, `-`),
+and no virtual lines of new code.
+
 **Anchors and fillers.** `dv.split_anchors` gives pairs `{ new line, old line }` that must be on one screen row:
 `l1` and `o1`; each unchanged line of the range with its old line (`dv.map`); for each block its start on both sides
 (an empty side has the line where its lines would go), each pair of a block and the two lines after it, and the
 two lines after the block; and `l2 + 1` with `o2 + 1`. The pairs are in order on both sides.
+
+The anchor after a pair is tagged `early` when only one side leaves the block there: the other side has more lines
+in the block (for example a changed line, then deleted lines at the end of the block). The line after the pair of
+that side is the first line after the block, and the rule of the range is above it. That rule comes after the rest of the block, so
+`dv.align` measures that side at the start of the virtual lines above its line (`row` minus its `fill`), not at
+the line. So the deleted lines after the pair get their fillers on the other side only. Without the tag they got
+fillers on both sides (seen: two fillers on each side for one wrapped pair and one deleted line). The tag changes
+nothing when the line has no virtual lines above it.
 
 `dv.align` puts the fillers. It measures the rows of each anchor in both windows once, before it puts any filler
 (`dv.row_at`: `nvim_win_text_height` counts wrapped lines and virtual lines, such as the note, the rules and the
@@ -1010,7 +1056,8 @@ old top rule). For the first anchor it compares the virtual lines above `l1` and
 compares the rows from the first anchor, with the fillers already put. The shorter side gets the difference as
 filler lines above the anchor row. A filler line is `╱` to the window width after a blank gutter
 (`NvtourDiffFiller`, `virt_lines_leftcol`). A row past the last line cannot have a line above it: the filler goes
-below the last line then. The fillers of a row are one extmark, so their order is ours. Alignment runs again on
+below the last line then. The virtual lines of a row are one extmark, so their order is ours: fillers go before
+the other virtual lines of their line (the rule of the range), so both bottom rules of the range are on one row. Alignment runs again on
 each draw: after a step is drawn, an edit, and `WinResized` (wrapping changes the heights).
 
 **Scroll sync.** There is no `scrollbind`: closed folds and virtual lines break it. The autocmds of the split
@@ -1061,17 +1108,21 @@ the step do not change. The key again goes back to the new code. It is for the `
 `split` view shows both sides already. (The `flip` view of a step is the one with the marks on the new lines and
 no old lines; this key is how the reader sees the old lines of it.)
 
+A suggestion has the same key. Its other side is the proposed buffer (`dv.sg_buf`, "Suggested code"): the key
+shows the proposed file, with the step drawn on its new range and the add marks, and the key again shows the real
+buffer. In this section "the old code" is the other side of the step, so for a suggestion it is the proposed file.
+
 **The key.** `flip` (`<leader>wf`) is in `DEFAULT_KEYS`, in `KEYS.tour` after `diff_view`, and in `key_actions`
 (so it is in `keys_line`, the key line of the card). `:NvtourFlip` runs the same handler, `H.flip`. It returns `{ ok, flipped, message }`. A refusal
 is `ok = true` with `flipped = false`, because it is not an error: `nvtour: not a diff step`, `nvtour: a new file has
 no old code`, `nvtour: the split view shows both sides` (also `nvtour: the step has no lines`, `nvtour: the step is
-not in a window`). A flip gives `nvtour: old code @REF`, and the way back `nvtour: new code`. When the window
+not in a window`). A flip gives `nvtour: old code @REF` (a suggestion: `nvtour: suggested code`), and the way back `nvtour: new code`. When the window
 cannot show the other side, the handler fails with exit 5 and the flip ends.
 
 `S.dv_flip = { step, win, shadow }` while it is flipped.
 
 **The shadow step.** The old side is drawn with a shadow of the step (`dv.shadow`): `setmetatable({ buf = old_buf,
-l1 = o1, l2 = o2, parts = ..., diff = false, shadow_of = step }, { __index = step })`. The range is the old range
+l1 = o1, l2 = o2, parts = ..., diff = false, suggest = false, shadow_of = step }, { __index = step })`. The range is the old range
 (for a step with no old lines, the one line where the new lines go). It takes all other fields from the step, also
 `n`, so `render_step` draws it as the current step: the note, the rules, the marker, the "next" line and the range
 style are as on the step. Its own fields (`extmark_ids`, `drawn_win`, `below`, ...) are on the shadow table, not on
@@ -1086,6 +1137,12 @@ the split view):
 The parts keep their letters. An `old:` part is a normal part of its old lines. A new part on unchanged lines is
 on the old lines that it maps to (`dv.map`). A new part on changed lines is left out (`gone`: it has no tag).
 `part.focused` and `chapter_at` read the real step of a shadow, so a focus and a chapter are the same.
+
+**The shadow of a suggestion** is on the proposed buffer, on its new range (`dv.extra_range`: `l1..l1 + #suggest - 1`).
+Its marks are the ones of the new side (`dv.new_marks`): the add tint and the changed words, and `+` or `~` in the
+sign of each line (`dv.line_opts`); there is no `-`, no `NvtourStrike` and no delete tint. A part on real lines
+that the suggestion keeps is on the proposed lines that it maps to (`dv.map` from the real side to the proposed
+file). A part on a real line that the suggestion deletes or changes is left out (`gone`).
 
 **To the old code.**
 1. `from = anim.capture(win)`: `win` is the tour window of the step, and it must show the buffer of the step.
@@ -1104,8 +1161,14 @@ on the old lines that it maps to (`dv.map`). A new part on changed lines is left
    fade (see "Animation", "Rows that stay"). Without the animation (`anim.capture` gives nil) or without RGB
    colours, the swap is drawn at once.
 
-The winbar has ` Δ REF (old)` in the flipped window. The card has a third diff line `old code @REF · <leader>wf
-new code` (the key part only when the key is installed), and its second line has `<leader>wf flip`.
+The winbar has ` Δ REF (old)` in the flipped window (a suggestion: ` (suggested)`, no ` Δ`). The card has a third diff line `old code @REF · <leader>wf
+new code` (a suggestion: `suggested code · <leader>wf real code`; the key part only when the key is installed), and its second line has `<leader>wf flip`.
+
+**The winbar after a swap.** A buffer keeps the window options of the window that showed it last. The old buffer
+(or the proposed buffer) was in the extra window of a split before, which has its own winbar (` old @REF` or
+` suggested`), so the tour window got that winbar when the flip showed the buffer. `dv.flip_swap` sets the winbar
+of nvtour again after it shows the other buffer, in both directions, when the window had the winbar of nvtour
+before. It sets that value itself and does not call `set_winbar`, which keeps a winbar that is not ours.
 
 **Back to the new code.** The same in reverse: `dv.flip_swap(win, step, shadow, false)` maps the view back (`dv.map`
 with `back`), shows the new buffer, deletes the marks of the shadow (after the fade), draws the step again, and
@@ -1130,7 +1193,7 @@ puts the cursor on the old line of the part (the first line for a part that was 
 `rerender_buf` of the old buffer and `WinResized` draw the shadow again (`dv.flip_redraw`), not the marks of the
 step in the old buffer.
 
-`status` prints `flip: old code @REF` and has `flipped = true` in `--json` while the current step is flipped.
+`status` prints `flip: old code @REF` (a suggestion: `flip: suggested code`) and has `flipped = true` in `--json` while the current step is flipped.
 
 ### Links between steps
 
@@ -1374,9 +1437,8 @@ is open, `H.peek` closes it first; the same step again (or no step) only closes:
 
 `peek.lines(step, width)` builds the lines with the functions of `render_step`, which return chunk lists:
 `arrival_lines` (the `◇` line is added, after the chapter heading, when the arrival lines have none,
-because the peek is about one step), `note_chunks(note, width, true)` (plain, no prefix), `suggest_lines` in the frame `peek.box`
-(`frame` uses the same function, so the frame of the suggestion is the same in both places), and
-`next_lines`. A lost step gets a `✗ lost` line first. The chunks become the lines of a scratch buffer
+because the peek is about one step), `note_chunks(note, width, true)` (plain, no prefix), `dv.peek` in the frame `peek.box` (the box of a diff step or
+a suggestion, see "Diff steps" and "Suggested code"), and `next_lines`. A lost step gets a `✗ lost` line first. The chunks become the lines of a scratch buffer
 `nvtour://peek` (`bufhidden = wipe`) with one extmark per chunk (`ns` `nvtour_peek`). The window is
 `nvim_open_win(buf, false, { relative = "cursor", row = 1, col = 0, border = "rounded", style = "minimal",
 focusable = false, zindex = 60, title = "N/T label" })`, `winhighlight = FloatBorder:NvtourFrame<Role>`. The
@@ -1421,23 +1483,81 @@ from the note through the range.
 
 ### Suggested code
 
-`--suggest` gives the lines that would replace `l1..l2`. They are only virtual lines: the buffer and
-the file do not change.
+`--suggest` gives the lines that would replace `l1..l2`. The buffer and the file never change. A suggestion is a
+diff whose real side is the old side (see "Diff steps"): the lines of the range are the old side, and the
+**proposed file** is the new side. The step uses the same engine as a diff step (`dv.sides`, `dv.range`,
+`dv.layout`, `dv.draw`, the views, the split window, the alignment and the flip); the differences are below.
 
-- **Current step.** Below `l2`, before the "next" line: a frame like the note block, with the title
-  ` suggested ` in `NvtourLabel<Role>` in its top border; each line is `+ ` in `NvtourSign<Role>` and
-  the code. The lines `l1..l2` get `hl_group = NvtourStrike` (strikethrough only, so the syntax colour
-  stays) from the first non-blank character to the end of the line, `priority = 140`. Band style: a
-  `suggested` line and the `+ ` lines in the band.
-- **Code.** Tabs are expanded with the `'tabstop'` of the buffer. Up to 4 cells (band: 2) of the
-  common indentation are removed, the cells of `│ ` and `+ `, so the new code is in the column of the
-  code that it replaces. Colours: the language of the buffer's filetype
-  (`vim.treesitter.language.get_lang`), `vim.treesitter.get_string_parser` on the text, and the
-  captures of its `highlights` query as `@capture.lang` (inner captures win; `_*`, `spell`, `nospell`
-  and `conceal` are skipped). Without a parser or a query the code is `NvtourSuggest`. A line wider
-  than the frame is cut with `…` (code does not wrap).
-- **Other steps.** One line `suggested: N lines` in `NvtourNoteCollapsed`, with the grey `╶─ ` lead.
-- `scroll_to` counts the suggestion with the other lines below `l2`.
+**The proposed file** (`dv.proposed(step)`). The lines of the buffer of the step with `l1..l2` replaced by
+`step.suggest`. It is nil for a step with no suggestion, a lost step, or a buffer that is not loaded. It is
+`S.dv_sg[step] = { tick, l1, l2, suggest, old, lines, hunks, buf, syntax }` (weak keys), cached for the
+`changedtick` of the buffer, `l1`, `l2` and the suggestion. An edit of the buffer, a move of the step or a new
+suggestion gives a new one, so the diff follows the edit. The hunks are `dv.hunks(lines l1..l2 of the buffer,
+suggestion, l1 - 1)`: only the range is diffed, and the hunks are numbered as in the whole files. The range on the
+new side is `l1 .. l1 + #suggest - 1` and `dv.range` has `wide`, so every hunk is in the step (no edge rule): a
+suggestion that only deletes lines is a deletion. The stats are the ones of a diff: a pair is two alike lines
+(`dv.words`), `deleted` counts the real lines that go, `added` the new lines in no pair. A line that the suggestion
+keeps is in no hunk. `--suggest` always replaces the whole range, so the lines that stay must be in it.
+
+**The scratch buffer** (`dv.sg_buf(step)`) is made when a view needs it (the split window and the flip; the inline
+view does not). It is named `nvtour://suggest/N/REL` (`N` is the step number when it was made, `REL` the path of
+the file), `buftype = nofile`, `bufhidden = hide` (the marks stay when no window shows it), `swapfile` off, not
+modifiable, with the `filetype` of the buffer of the step, so it has the syntax of the file. It has `b:nvtour_ref =
+{ ref = "suggested", file }`, set before the filetype, so a `FileType` autocmd can see it. nvtour writes it (the
+only write, to an `nvtour://` buffer, §12) and writes it again when the proposed file changed (`written` is the
+tick of the lines in it). `dv.sg_drop(step)` deletes it and the cache entry: `edit --suggest ''` (after the steps
+are drawn again, so the split is closed first) and `remove` do it; `clear` and `start` delete all `nvtour://`
+buffers.
+
+**Inline drawing** (the current step: `render_step` → `dv.layout` → `dv.draw`). A block of the layout has `at`: the
+line of the buffer above which its new lines go, the first real line after the block when it is in `l1..l2`, else
+nil (the block ends at `l2`: below `l2`).
+- **Real lines that the suggestion deletes or changes** (`L.osign`): `NvtourStrike` from the first non-blank
+  character to the end of the line (`priority = 140`; strikethrough only, so the syntax colour stays), the delete
+  tint (`NvtourDiffDelete` as `hl_group` with `hl_eol`, `priority = 110`; never `line_hl_group`, which hides the
+  words), the changed words of a pair in `NvtourDiffDeleteText` (`priority = 130`), and `-` in the first cell of the
+  sign (`dv.line_opts` with `old`; the second cell keeps the bar or the bracket). `vim.g.nvtour_diff_bg = false`
+  leaves out the tint. A real line that stays has nothing more than the other lines of the range.
+- **New lines** are virtual lines (`dv.vline`, the function of the old lines of a diff step, with the add colours):
+  the gutter has `+` (`~` for the new line of a pair) in the first sign cell (`NvtourDiffSignAdd`,
+  `NvtourDiffSignChange`), the bar in the inline view and blank number cells (the line is not in the file);
+  the code has its syntax colours on `NvtourDiffAdd`, the changed words of a pair in `NvtourDiffAddText`, and
+  the padding to the window width is `NvtourDiffAdd`. Tabs are expanded with the `'tabstop'` of the buffer. There
+  is no shift of the indentation: the code is in the code column. A line wider than the window is cut with `…`.
+  The syntax colours come from `code_chunks` on the whole proposed file, cached in `S.dv_sg[step].syntax`, so a line
+  out of its context (in a comment, a string) is right; a byte without a group is `NvtourSuggest`. There are no
+  parts or `--expect` marks on these lines (they are on the real lines).
+- **Placement.** The new lines of a block go right after its real lines: as `virt_lines_above` on the real line
+  `at`. A block that ends at `l2` (also a block of new lines only at the end) puts them below `l2`, in the extmark
+  below `l2` before the "next" line (the side view: before the bottom rule); `step.below` counts them, so
+  `scroll_to` sees them. A pure addition before `l1` (`at = l1`) goes above `l1` in the extmark of the note, after
+  it (the side view: after the top rule), as the old lines of a diff step. A pure deletion has no virtual line: the
+  real lines are struck.
+- The frame titled ` suggested ` is gone. The card says it (below).
+- **Other steps.** The inline view has one collapsed line below `l2`, `╶─ suggested: +3 −2 ~1`
+  (`NvtourNoteCollapsed`, in the frame or the band; instead of `suggested: N lines`). The side view has nothing.
+- **Peek.** The box of a diff step (`dv.peek`, for each block `- ` and `+ ` lines, with syntax colours, tints and
+  word spans, `⋯` between blocks), titled ` suggested +3 −2 ~1 `. The `-` lines are the real lines of the blocks.
+- **Card.** `suggested change · +3 −2 ~1` instead of the diff line, then `view VIEW (FROM)` and the keys (`dv.card`).
+
+**Views.** `dv.view` works as for a diff step: `diff_view` of the step (the CLI and the schema accept it with
+`suggest`), the key `<leader>wd` (`H.diff_view`: the current step must be a diff step or have a suggestion),
+`vim.g.nvtour_diff_view`, else `dv.auto` of the diff of the suggestion (a rewrite of a block is `split`). The
+flip key works too. In the views `split` and `flip` the tour window has the marks of the real lines only (strike,
+tint, words, `-`) and no virtual lines of new code.
+- **Split** (`dv.split_want` with `side = "right"`). The tour window keeps the real buffer. The extra window is on
+  its right and shows the proposed buffer (`dv.sg_buf`); nothing is copied. The marks of the new side (the add tint,
+  the words and `+` or `~` as a sign of its own) are on the proposed buffer, and its rules are `── suggested ·
+  L1-L2 ───` and a plain line. The winbar of the extra window is ` suggested`. The alignment, the scroll sync, the
+  cursor line and the folds are the ones of the diff step ("Diff steps: the split view"). The window closes with
+  `edit --suggest ''`.
+- **Flip.** The tour window shows the proposed buffer, with the shadow step on `l1 .. l1 + #suggest - 1` and the
+  add marks; the key again shows the real buffer. The winbar has ` (suggested)` (see "Diff steps: flip").
+  `edit --suggest ''` ends it.
+
+`status` has `suggested = { added, deleted, changed, view, view_from }` per step (`dv.suggested`) next to `suggest`
+(the lines), and the text line `+ suggested: N lines, +A −D ~C, view VIEW (FROM)`; the results of the step commands
+have `suggested` too. `edit` of the buffer, `--suggest TEXT|-` and `--suggest ''` redraw the step with the new diff.
 
 ### Side view
 
@@ -1445,10 +1565,12 @@ the file do not change.
 above is the inline view. In the side view (`render_step` → `side.draw`):
 
 - **Every step:** the line numbers (`number_hl_group`) only. No note, link line, chapter line, eol marker
-  or collapsed suggestion.
-- **Current step:** the range style, then below `l2` the suggested code (the frame of "Suggested code",
-  without the gutter bar), `NvtourStrike` on the replaced lines and the `--expect` marks (as inline). `step.below` counts the lines below `l2`
-  for `scroll_to`. A diff step also has its tints, signs and old lines (§6, "Diff steps"): the old lines come
+  or collapsed line of a suggestion or a diff.
+- **Current step:** the range style and the `--expect` marks (as inline). A suggestion is drawn as in "Suggested
+  code", without the gutter bar: the strike, the tint and `-` on the real lines that go, and its new lines as
+  virtual lines between the real lines. The new lines that go below `l2` come before the bottom rule, and a pure
+  addition above `l1` comes after the top rule. `step.below` counts the lines below `l2` (the new lines and the
+  rule) for `scroll_to`. A diff step has its tints, signs and old lines (§6, "Diff steps"): the old lines come
   after the top rule, and the sign of the range style keeps its second cell (`~┌`).
 
 The **range style** is `S.range_style` (from the cycle key or `range_style STYLE`), else
@@ -1476,6 +1598,7 @@ a current step and closes it otherwise. Lines, highlighted with extmarks in `nvt
 working tree · <branch> @ <sha12>       the version, see below
 repo <name> | worktree <name>           the repository
 diff against <ref> · <sha12> · +3 −2 ~1  a diff step: the base and the stats (`· new file`: no stats)
+suggested change · +3 −2 ~1             a suggestion: the stats of its diff, instead of the line above
 view inline (auto) · <leader>wd view     the view, where it comes from, the installed keys
 ↔ SHEET#STEP                            NvtourVia
 ↑ from N: <via>                         --via or --from of this step
@@ -1807,7 +1930,7 @@ current step.
 3a. Never replace a modified buffer that cannot be hidden (that would run `'autowrite'`).
 3. Never close windows/tabs we did not create (panel window, diff tabs, the peek float, the fade
    curtain and the old window of the split view only). The old window is one that nvtour makes, and it is closed
-   only while it still has `w:nvtour_diff_old` (`dv.split_close`). The fade shows the old buffer again for a moment with `'modifiable'` off, and
+   only while it still has `w:nvtour_diff_old` (`dv.split_close`; the extra window of a suggestion is the same). The fade shows the old buffer again for a moment with `'modifiable'` off, and
    always restores it.
 4. Never touch an nvim instance the user did not select (no broadcasting). The one exception is the probe's
    ID chunk (§3, "nvtour ID"): it sets `g:nvtour_id`, the `<leader>wi` key (only when free) and one
@@ -1915,7 +2038,7 @@ expect = ["it->second"]              # list or one string
 parts = [{ at = "/it->second/", text = "it" }]  # list of L1[-L2], /TEXT/... or { at, text }; "old:..." is in the old lines of a diff step
 suggest = """
         it->second.expires_at += ttl;
-"""                                  # string with new lines, or a list of lines
+"""                                  # string with new lines, or a list of lines: all the new lines of the range
 sheet = "#evict"                     # SHEET#STEP or #STEP
 chapter = "The bug"                  # starts a chapter at this step
 
@@ -1935,7 +2058,7 @@ from = 1                             # optional: the link comes from step 1 (an 
 [[step]]
 at = "src/a.cpp:/it->second/-1+2"
 diff = "origin/master"               # optional: the range against the file at a git ref (not with diagram or suggest)
-diff_view = "inline"                 # optional: inline, split or flip (needs diff; default: chosen from the change)
+diff_view = "inline"                 # optional: inline, split or flip (needs diff or suggest; default: chosen from the change)
 role = "fix"
 label = "changed: copy first"
 note = "[The old code](a) used the iterator after `erase()`."
@@ -1955,7 +2078,8 @@ The keys have the meaning of the options of the commands of the same names (`ste
 `diagram`, `start`): `at` is the location argument of `step` (`FILE:L1[-L2]` or `FILE:/TEXT/...`; with
 `diagram`, `L1[-L2]` or `/TEXT/...`, as `step --diagram NAME`), `show = false` is `--no-show`. A chapter
 is a key of the step: there is no `[[chapter]]` table. `diff` is `--diff` (a non-empty git ref) and `diff_view` is
-`--diff-view`. These combinations are exit 2 with the entry in front (`step[2]: "diff" and "diagram" cannot be used
+`--diff-view`, and it sets the view of a step with `diff` or with `suggest` (the views of a suggestion are in §6,
+"Suggested code"). These combinations are exit 2 with the entry in front (`step[2]: "diff" and "diagram" cannot be used
 together`): `diff` with `diagram`, `diff` with `suggest`, `diff_view` without `diff` or `suggest`, and a part
 `old:...` without `diff`; `parse_tour` and `build_request` share the check (`diff_conflict`). The steps are added in file order (`at` is a
 location, never an insert position). A diagram `file` is read from the cwd of the CLI, with the format
