@@ -1164,6 +1164,8 @@ def format_status(res: dict[str, Any], workspace: str) -> str:
     out.append(f"panel: {'open' if panel.get('open') else 'closed'}   diff tabs: {res.get('diff_tabs', 0)}")
     if res.get("view") == "side":
         out.append(f"view: side ({res.get('range_style') or 'rules'}), card {'open' if res.get('card') else 'closed'}")
+    if res.get("split"):
+        out.append(f"split: open (win {res['split']['win']})")
     out.append(f"keys: {format_keys(res.get('keys'))}")
     if res.get("id"):
         out.append(f"nvim: {res['id']} (the nvtour ID; <leader>wi copies it)")

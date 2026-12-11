@@ -949,14 +949,12 @@ def drawn(nv):
 def test_the_flip_and_the_split_view(dcli, nv, gutter):
     ok(dcli("start", "Views"))
     ok(dcli("step", "v.c:3-9", "--diff", "base", "--note", "Sum."))
-    inline = drawn(nv)
-    ok(dcli("edit", "1", "--diff-view", "split"))
-    assert drawn(nv) == inline  # split is drawn as inline for now
-    ok(dcli("edit", "1", "--diff-view", "flip"))
-    vl = above(nv)
-    assert sorted(vl) == [2] and old_rows(vl[2]) == []  # only the note: no old lines
-    assert {r: s for r, s in signs(nv).items() if s[0] != " ▎"} == CHANGE
-    assert tints(nv) == [4, 5, 6] and spans(nv, "NvtourDiffAddText") == [(4, 8, 11), (5, 8, 12), (6, 8, 12)]
+    for view in ("split", "flip"):  # the tour window of the split view has the marks of flip
+        ok(dcli("edit", "1", "--diff-view", view))
+        vl = above(nv)
+        assert sorted(vl) == [2] and old_rows(vl[2]) == []  # only the note: no old lines
+        assert {r: s for r, s in signs(nv).items() if s[0] != " ▎"} == CHANGE
+        assert tints(nv) == [4, 5, 6] and spans(nv, "NvtourDiffAddText") == [(4, 8, 11), (5, 8, 12), (6, 8, 12)]
 
 
 def test_scroll_shows_the_old_lines(dcli, nv, gutter):
@@ -1034,10 +1032,10 @@ def test_the_other_steps(dcli, nv, gutter):
     assert [vtext(content(line)) for line in below["virt_lines"]] == ["diff @base: +0 −0 ~3"]
     assert not any(d.get("hl_group") in ("NvtourDiffAdd", "NvtourDiffAddText") for d in dmarks(nv) if d["row"] < 9)
     assert all(old_rows(lines) == [] for r, lines in above(nv).items() if r < 9)
-    # the rewrite: auto gives split, drawn as inline for now
+    # the rewrite: auto gives split; its old lines are in the old window
     s = status(dcli)["steps"][1]["diff"]
     assert (s["view"], s["view_from"], s["deleted"], s["added"]) == ("split", "auto", 5, 6)
-    assert len(old_rows(above(nv)[19])) == 5
+    assert old_rows(above(nv).get(19, [])) == [] and status(dcli)["split"]["step"] == 2
     # the side view: the other step has its line numbers only
     nv.exec_lua("_G.nvtour.dispatch('view', { mode = 'side' })")
     try:
@@ -1117,7 +1115,7 @@ def test_the_view_key(dcli, nv, gutter, notes):
         nv.input("\\wd")
         time.sleep(0.1)
         assert view() == (want, "key") and notes()[-1] == f"nvtour: diff view {want}"
-        assert (len(old_rows(above(nv).get(4, []))) == 3) == (want != "flip")  # flip: no old lines
+        assert (len(old_rows(above(nv).get(4, []))) == 3) == (want == "inline")  # split, flip: no old lines
     assert "view inline (key)" in ok(dcli("status"))
     nv.command("NvtourDiffView flip")
     assert view() == ("flip", "key")
@@ -1177,3 +1175,360 @@ def test_the_highlight_groups(nv, lua):
                          ("NvtourDiffSignChange", "Changed")):
         if "fg" in hl(accent):
             assert hl(name)["fg"] == hl(accent)["fg"]
+
+
+# ---------------------------------------------------------------------------
+# The split view: the old side in a window of its own, on the left of the tour window
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def split(nv, gutter):
+    """Room for two code windows (and the card in the side view)."""
+    nv.command("set columns=200")
+    yield
+    nv.exec_lua("_G.nvtour.dispatch('clear', {}); _G.nvtour.state.view = nil; vim.g.nvtour_follow_cursor = nil")
+    nv.command("only | set columns=80")
+
+
+def old_win(dcli):
+    return (status(dcli).get("split") or {}).get("win")
+
+
+def wvar(nv, win, name):
+    return nv.exec_lua("return vim.w[...][select(2, ...)]", win, name)
+
+
+def dv_marks(nv, buf):
+    return [m[3] | {"row": m[1], "col": m[2]} for m in ns_marks(nv, "nvtour_dv", buf)]
+
+
+def win_buf(nv, win):
+    return nv.api.win_get_buf(win).handle
+
+
+def old_buf(nv):
+    return find_buf(nv, "nvtour://base/v.c").handle
+
+
+def fills(marks):
+    """Row -> the number of filler lines above it ("end": below the last line)."""
+    out = {}
+    for d in marks:
+        n = sum(1 for line in d.get("virt_lines") or [] if "╱" in vtext(line))
+        if n:
+            out[d["row"] if d.get("virt_lines_above") else "end"] = n
+    return out
+
+
+def view_of(nv, win):
+    return nv.exec_lua("return vim.api.nvim_win_call(..., vim.fn.winsaveview)", win)
+
+
+def screen_row(nv, win, line):
+    """The screen row of the text of `line` in `win`: its window row, its winbar and the rows from its
+    view (the same count as a redraw: nvim_win_text_height from the top line, less the virtual lines
+    above the top line that the view does not show)."""
+    v = view_of(nv, win)
+    top = v["topline"]
+    upto = nv.api.win_text_height(win, {"start_row": top - 1, "end_row": line - 1})["all"]
+    one = nv.api.win_text_height(win, {"start_row": line - 1, "end_row": line - 1})
+    hidden = nv.api.win_text_height(win, {"start_row": top - 1, "end_row": top - 1})["fill"] - v["topfill"]
+    bar = 1 if nv.api.get_option_value("winbar", {"win": win}) else 0
+    return nv.api.win_get_position(win)[0] + bar + upto - (one["all"] - one["fill"]) - hidden
+
+
+# (range, the pairs of a new line and its old line that must be on one row)
+CASES = {
+    "change": ("v.c:3-9", [(b, b) for b in range(3, 11)]),
+    "deletion": ("v.c:10-11", [(10, 10), (11, 16), (12, 17)]),
+    "addition": ("v.c:11-16", [(11, 16), (12, 17), (15, 18), (16, 19), (17, 20)]),
+    "rewrite": ("v.c:18-25", [(18, 21), (19, 22), (20, 23), (26, 28)]),
+    "to the end": ("v.c:18-26", [(18, 21), (19, 22), (20, 23), (26, 28)]),  # l2 + 1 and o2 + 1 past the end
+}
+
+
+def test_the_split_window(dcli, nv, split):
+    ok(dcli("start", "Split"))
+    ok(dcli("step", "v.c:18-26", "--diff", "base", "--note", "The rewrite."))
+    tour = nv.current.window.handle
+    st = status(dcli)
+    win = st["split"]["win"]
+    assert st["split"]["step"] == 1 and st["steps"][0]["diff"]["view"] == "split"
+    assert f"split: open (win {win})" in ok(dcli("status"))
+    # on the left of the tour window, the base in it; the focus stays in the tour window
+    assert win_buf(nv, win) == old_buf(nv) and nv.current.window.handle == tour
+    assert nv.api.win_get_position(win)[1] < nv.api.win_get_position(tour)[1]
+    assert nv.api.win_get_position(win)[0] == nv.api.win_get_position(tour)[0]
+    assert wvar(nv, win, "nvtour_diff_old") is True and wvar(nv, tour, "nvtour_diff_old") is None
+    for name in ("number", "signcolumn", "wrap"):
+        assert nv.api.get_option_value(name, {"win": win}) == nv.api.get_option_value(name, {"win": tour})
+    assert not nv.api.get_option_value("scrollbind", {"win": win}) and not nv.api.get_option_value("cursorline", {"win": win})
+    # the tour window: no old lines, the marks of the new lines, "+" (the rewrite has no pairs)
+    assert all(old_rows(lines) == [] for lines in above(nv).values())
+    assert tints(nv) == list(range(19, 25))
+    assert {r: s[0][0] for r, s in signs(nv).items() if s[0][0] != " "} == {r: "+" for r in range(19, 25)}
+    # the old window: the tint and "-" on old lines 23-27, the rules around o1-o2 (21-28)
+    marks = dv_marks(nv, old_buf(nv))
+    tinted = sorted(d["row"] for d in marks if d.get("hl_group") == "NvtourDiffDelete")
+    assert tinted == list(range(22, 27))
+    assert all(d["hl_eol"] and d["end_row"] == d["row"] + 1 and d["priority"] < 130 for d in marks if d.get("hl_group") == "NvtourDiffDelete")
+    assert not any(d.get("line_hl_group") for d in marks)
+    assert sorted(d["row"] for d in marks if d.get("sign_text") == "- ") == list(range(22, 27))
+    rules = {(d["row"], bool(d.get("virt_lines_above"))): [vtext(line).strip() for line in d["virt_lines"]] for d in marks if d.get("virt_lines")}
+    top = rules[(20, True)]
+    assert top[-1].startswith("── old @base · 21-28 ─") and top[-1].endswith("─")
+    assert rules[(27, False)][0] == "─" * len(rules[(27, False)][0])  # below the last line (28)
+    # the cursor line of the tour window (19) on its old line (22), below the tint
+    cur = [d for d in marks if d.get("hl_group") == "CursorLine"]
+    assert [d["row"] for d in cur] == [nv.api.win_get_cursor(tour)[0] + 2] and cur[0]["priority"] < 110
+    nv.api.win_set_cursor(tour, [20, 0])
+    nv.exec_lua("vim.api.nvim_exec_autocmds('CursorMoved', {})")
+    assert [d["row"] for d in dv_marks(nv, old_buf(nv)) if d.get("hl_group") == "CursorLine"] == [22]
+    # the namespace shows only in the two windows
+    assert sorted(nv.exec_lua("return vim.api.nvim__ns_get(...).wins", nv.api.create_namespace("nvtour_dv"))) == sorted([win, tour])
+
+
+def test_the_fillers_of_a_deletion(dcli, nv, split):
+    ok(dcli("start", "Fillers"))
+    ok(dcli("step", "v.c:10-11", "--diff", "base", "--diff-view", "split"))
+    new = find_buf(nv, "/v.c").handle
+    # old lines 11-15 are deleted above new line 11: five filler lines there, in the tour window; one
+    # above l1 and one below l2 for the rules of the old side (the inline view has no note here)
+    assert fills(dv_marks(nv, new)) == {9: 1, 10: 5, 11: 1}
+    line = next(d for d in dv_marks(nv, new) if d["row"] == 10)["virt_lines"][0]
+    assert line[0][0].strip() == "" and set(line[1][0]) == {"╱"} and line[1][1] == "NvtourDiffFiller"
+    assert width_of(nv, line) == nv.call("getwininfo", nv.current.window.handle)[0]["width"]
+    assert all(old_rows(lines) == [] for lines in above(nv).values())  # no old lines in the tour window
+    assert fills(dv_marks(nv, old_buf(nv))) == {}
+    # with a note (3 rows in its frame) above l1, the old side gets 2 fillers above its rule
+    ok(dcli("edit", "1", "--note", "Gone."))
+    assert fills(dv_marks(nv, new)) == {10: 5, 11: 1}
+    assert fills(dv_marks(nv, old_buf(nv))) == {9: 2}
+    top = next(d for d in dv_marks(nv, old_buf(nv)) if d["row"] == 9)["virt_lines"]
+    assert [vtext(line).strip()[:2] for line in top] == ["╱╱", "╱╱", "──"]  # the fillers, then the rule
+
+
+@pytest.mark.parametrize("view", ["side", "inline"])
+@pytest.mark.parametrize("case", list(CASES))
+def test_the_rows_line_up(dcli, nv, split, view, case):
+    nv.command(f"let g:nvtour_view = '{view}'")
+    at, pairs = CASES[case]
+    ok(dcli("start", "Rows"))
+    ok(dcli("step", at, "--diff", "base", "--diff-view", "split", "--note", "A note of the step."))
+    tour, win = nv.current.window.handle, old_win(dcli)
+    assert win
+    if view == "inline":
+        assert above(nv)[int(at.split(":")[1].split("-")[0]) - 1]  # the note above l1
+    new_count = len(nv.api.buf_get_lines(nv.api.win_get_buf(tour), 0, -1, False))
+    old_count = len(nv.api.buf_get_lines(old_buf(nv), 0, -1, False))
+
+    def check():
+        top = view_of(nv, tour)["topline"]
+        for b, a in pairs:
+            if top <= b <= new_count and a <= old_count:
+                assert screen_row(nv, tour, b) == screen_row(nv, win, a), (b, a)
+
+    check()  # the view of the jump
+    l1 = int(at.split(":")[1].split("-")[0])
+    for top in (1, max(1, l1 - 1), l1, l1 + 2):  # above the range, at l1, in the range (in a block)
+        nv.exec_lua("local w, t = ...; vim.api.nvim_win_call(w, function() vim.fn.winrestview({ topline = t, topfill = 0, lnum = t }) end)", tour, top)
+        assert view_of(nv, tour)["topline"] == top
+        nv.exec_lua("_G.nvtour._dv_sync(...)", tour)
+        check()
+
+
+def test_the_views_follow_each_other(dcli, nv, split):
+    ok(dcli("start", "Sync"))
+    ok(dcli("step", "v.c:10-11", "--diff", "base", "--diff-view", "split", "--note", "Gone."))
+    tour, win = nv.current.window.handle, old_win(dcli)
+    # One request scrolls a window and calls dv.sync (or not: `src` nil). nvim fires WinScrolled only
+    # when it is back in its main loop after a request (also without a UI), so within one request the
+    # sync is the one of the call. The cursor is set too: nvim keeps it in the view of the current window.
+    scroll = """
+        local w, v, src, echo = ...
+        vim.api.nvim_win_call(w, function() vim.fn.winrestview(v) end)
+        local out = src ~= vim.NIL and _G.nvtour._dv_sync(src) or vim.NIL
+        if echo ~= vim.NIL then
+          return { out, _G.nvtour._dv_sync(echo) }
+        end
+        return out
+    """
+
+    def restview(w, src=None, echo=None, **view):
+        return nv.exec_lua(scroll, w, view | {"lnum": view["topline"]}, src, echo)
+
+    assert view_of(nv, win)["lnum"] < 14
+    expect = restview(tour, tour, topline=11, topfill=2)  # three of the five fillers above line 11 are hidden
+    # new line 11 on row 2 goes with old line 16: the last two deleted lines (14, 15) are next to the
+    # two fillers; the cursor of the old window goes into its view
+    assert expect == {"win": win, "topline": 14, "topfill": 0, "leftcol": 0}
+    assert (view_of(nv, win)["topline"], view_of(nv, win)["topfill"], view_of(nv, win)["lnum"]) == (14, 0, 14)
+    # the echo: the WinScrolled of the old window with that view is ignored, the tour window stays
+    out = restview(tour, tour, win, topline=11, topfill=1)
+    assert out[0]["win"] == win and out[1] is None and view_of(nv, tour)["topfill"] == 1
+    # the old window scrolled by the user: the tour window follows
+    restview(win, win, topline=17, topfill=0)
+    assert view_of(nv, tour)["topline"] == 12
+    # the autocmd (one, for both windows) with the windows that scrolled in v:event
+    assert nv.exec_lua("return #vim.api.nvim_get_autocmds({ group = 'nvtour_dv', event = 'WinScrolled' })") == 1
+    nv.exec_lua("vim.api.nvim_exec_autocmds('WinScrolled', { group = 'nvtour_dv' })")  # an empty v:event: nothing
+    assert view_of(nv, win)["topline"] == 17
+    restview(tour, topline=3, topfill=0)  # no sync in the request: the autocmd after it
+    nv.exec_lua("return 1")
+    assert view_of(nv, win)["topline"] == 3 and screen_row(nv, tour, 10) == screen_row(nv, win, 10)
+
+
+def test_the_folds_are_mirrored(dcli, nv, split):
+    ok(dcli("start", "Folds"))
+    ok(dcli("step", "v.c:18-26", "--diff", "base"))
+    tour, win = nv.current.window.handle, old_win(dcli)
+    ok(dcli("focus", "--steps"))
+
+    def closed(w):
+        return nv.exec_lua("""
+            return vim.api.nvim_win_call(..., function()
+              local out, l = {}, 1
+              while l <= vim.fn.line('$') do
+                local e = vim.fn.foldclosedend(l)
+                if e ~= -1 then table.insert(out, { l, e }); l = e + 1 else l = l + 1 end
+              end
+              return out
+            end)""", w)
+
+    assert closed(tour) == [[1, 15]]
+    assert closed(win) == [[1, 18]]  # new 16 is old 19
+    ok(dcli("unfocus"))
+    assert closed(tour) == [] and closed(win) == []
+
+
+def test_jumps_follow_and_peek_skip_the_old_window(dcli, nv, split):
+    ok(dcli("start", "Skip"))
+    ok(dcli("step", "v.c:18-26", "--diff", "base", "--label", "rewrite"))
+    ok(dcli("step", "v.c:21-28", "--ref", "base", "--label", "the old one"))  # on the buffer of the old side
+    ok(dcli("step", "a.c:1-3", "--label", "other file"))
+    tour, win = nv.current.window.handle, old_win(dcli)
+    # follow: the cursor in the old window, on the lines of step 2, does not make it current
+    nv.exec_lua("vim.g.nvtour_follow_cursor = true")
+    nv.api.set_current_win(win)
+    nv.api.win_set_cursor(win, [22, 0])
+    nv.input("")
+    time.sleep(0.4)
+    assert status(dcli)["current"] == 1
+    # peek there gives the current step
+    assert nv.exec_lua("return _G.nvtour.dispatch('peek', {})")["n"] == 1
+    nv.exec_lua("_G.nvtour.dispatch('peek', {})")  # closes it
+    # ]w with the cursor in the old window: step 2 shows in the tour window, which gets the focus
+    nv.api.set_current_win(win)
+    nv.input("]w")
+    time.sleep(0.2)
+    assert status(dcli)["current"] == 2 and nv.current.window.handle == tour
+    assert win_buf(nv, tour) == old_buf(nv) and old_win(dcli) is None  # step 2 has no diff
+    assert not nv.api.win_is_valid(win)
+    ok(dcli("goto", "1"))
+    win = old_win(dcli)
+    nv.api.set_current_win(win)
+    nv.input("]W")  # the last step, in another file
+    time.sleep(0.2)
+    assert status(dcli)["current"] == 3 and nv.current.window.handle == tour
+    assert nv.current.buffer.name.endswith("/a.c") and not nv.api.win_is_valid(win)
+
+
+def test_the_split_closes_and_is_reused(dcli, nv, split):
+    ok(dcli("start", "Lifetime"))
+    ok(dcli("step", "v.c:18-26", "--diff", "base"))
+    ok(dcli("step", "v.c:10-11", "--diff", "base", "--diff-view", "split"))
+    ok(dcli("step", "a.c:7-9", "--diff", "base", "--diff-view", "split"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base"))  # inline (auto)
+    tour, win = nv.current.window.handle, old_win(dcli)
+    assert win and win_buf(nv, win) == old_buf(nv)
+    # two split steps in a row: one window; a split step in another file changes its buffer
+    ok(dcli("goto", "2"))
+    assert old_win(dcli) == win and fills(dv_marks(nv, find_buf(nv, "/v.c").handle)) == {10: 5}
+    ok(dcli("goto", "3"))
+    assert old_win(dcli) == win and win_buf(nv, win) == find_buf(nv, "nvtour://base/a.c").handle
+    assert dv_marks(nv, old_buf(nv)) == [] and dv_marks(nv, find_buf(nv, "/v.c").handle) == []  # the marks of step 2 went
+    # the next step is inline: it closes
+    ok(dcli("goto", "4"))
+    assert old_win(dcli) is None and not nv.api.win_is_valid(win)
+    assert dv_marks(nv, find_buf(nv, "nvtour://base/a.c").handle) == []
+    # :NvtourDiffView inline closes it, split opens it again
+    ok(dcli("goto", "1"))
+    win = old_win(dcli)
+    nv.command("NvtourDiffView inline")
+    assert old_win(dcli) is None and not nv.api.win_is_valid(win)
+    assert len(old_rows(above(nv)[19])) == 5  # the old lines are in the tour window again
+    nv.command("NvtourDiffView split")
+    win = old_win(dcli)
+    assert win and nv.api.win_is_valid(win)
+    # edit removes the diff: it closes
+    ok(dcli("edit", "1", "--diff", ""))
+    assert old_win(dcli) is None and not nv.api.win_is_valid(win)
+    ok(dcli("edit", "1", "--diff", "base"))
+    win = old_win(dcli)
+    assert win
+    # the step is removed: it closes
+    ok(dcli("remove", "1"))
+    assert old_win(dcli) is None and not nv.api.win_is_valid(win)
+    # clear closes it and keeps no view
+    ok(dcli("goto", "1"))
+    win = old_win(dcli)
+    ok(dcli("clear"))
+    assert not nv.api.win_is_valid(win) and status(dcli).get("split") is None
+
+
+def test_the_user_closes_the_old_window(dcli, nv, split):
+    ok(dcli("start", "Close"))
+    ok(dcli("step", "v.c:18-26", "--diff", "base"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base", "--diff-view", "split"))
+    ok(dcli("goto", "1"))
+    tour, win = nv.current.window.handle, old_win(dcli)
+    nv.api.set_current_win(win)
+    nv.command("quit")
+    nv.exec_lua("return 1")  # the redraw is scheduled
+    time.sleep(0.1)
+    st = status(dcli)
+    assert st.get("split") is None and (st["steps"][0]["diff"]["view"], st["steps"][0]["diff"]["view_from"]) == ("inline", "key")
+    assert len(old_rows(above(nv)[19])) == 5  # drawn again, inline
+    assert dv_marks(nv, find_buf(nv, "/v.c").handle) == []
+    # it does not open again for that step; another split step opens it
+    ok(dcli("goto", "2"))
+    assert old_win(dcli)
+    ok(dcli("goto", "1"))
+    assert old_win(dcli) is None
+    # the tour window closes: the old window closes too
+    ok(dcli("goto", "2"))
+    win = old_win(dcli)
+    nv.command("vsplit")  # another window, so the tour window can close
+    nv.api.win_close(tour, True)
+    nv.exec_lua("return 1")
+    time.sleep(0.1)
+    assert not nv.api.win_is_valid(win) and status(dcli).get("split") is None
+
+
+def test_the_split_without_the_tint(dcli, nv, split):
+    nv.command("let g:nvtour_diff_bg = v:false")
+    ok(dcli("start", "No tint"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base", "--diff-view", "split"))
+    marks = dv_marks(nv, old_buf(nv))
+    assert not any(d.get("hl_group") == "NvtourDiffDelete" for d in marks) and tints(nv) == []
+    assert sorted((d["row"], d["col"], d["end_col"]) for d in marks if d.get("hl_group") == "NvtourDiffDeleteText") == \
+        [(4, 8, 9), (5, 8, 9), (6, 8, 9)]  # the words stay: s, d, p
+    assert sorted(d["row"] for d in marks if d.get("sign_text") == "- ") == [4, 5, 6]
+
+
+def test_old_parts_and_expect_in_the_old_window(dcli, nv, split):
+    ok(dcli("start", "Old parts"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base", "--diff-view", "split", "--note", "[old](a) and [new](b)",
+            "--part", "old:/int s =/", "--part-text", "s", "--part", "/int sum =/", "--expect", "int"))
+    marks = dv_marks(nv, old_buf(nv))
+    tags = [vtext(d["virt_text"]) for d in marks if d.get("virt_text")]
+    assert tags == ["  (a)"] and next(d for d in marks if d.get("virt_text"))["row"] == 4
+    assert any(d.get("hl_group") == "NvtourPartText" and d["row"] == 4 for d in marks)
+    assert sorted({d["row"] for d in marks if d.get("hl_group") == "NvtourMarkInfo"}) == [2, 4, 5, 6]  # in o1-o2
+    # the new side has the tag of its own part only
+    assert [vtext(d["virt_text"]) for d in dmarks(nv) if d.get("virt_text") and "(" in vtext(d["virt_text"])] == ["  (b)"]
+    # a focus on the old part dims the rest of the old range
+    nv.exec_lua("_G.nvtour.dispatch('part', { k = 1 })")
+    dims = [d for d in dv_marks(nv, old_buf(nv)) if d.get("hl_group") == "NvtourDim"]
+    assert dims and 4 not in [d["row"] for d in dims if d["col"] == 0 and d["end_col"] > 8]

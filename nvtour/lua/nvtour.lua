@@ -25,6 +25,7 @@ local function new_state()
     ns_diagram = api.nvim_create_namespace("nvtour_diagram"),
     ns_anchor = api.nvim_create_namespace("nvtour_anchor"), -- one extmark per step: where its lines are now
     ns_marks = api.nvim_create_namespace("nvtour_marks"), -- one extmark (and sign) per mark of the user
+    ns_dv = api.nvim_create_namespace("nvtour_dv"), -- the marks of the split view (see "Diff steps: the split view")
     flash = { buf = nil, seq = 0 },
     winbars = {}, -- [winid] = the window's own local 'winbar', restored by clear
     panel = { buf = nil, win = nil, text = {}, user_closed = false, line_map = {} },
@@ -41,6 +42,7 @@ local function new_state()
     refs = {}, -- [sha .. ":" .. file] = { buf, file, rel, ref, sha, lines }: buffers of steps at a git ref
     dv_cache = {}, -- [buf] = { tick, by = { [base key] = hunks } }: the diffs of the buffer (see "Diff steps")
     dv_override = setmetatable({}, { __mode = "k" }), -- [step] = the view that the reader chose for it
+    dv_split = nil, -- { win, tour_win, step, buf, new_buf, group, expect, cursor }: the window of the split view
     diagrams = {}, -- [name] = { name, file, buf, lines, header, links = { { text, file, l1, l2 } } }
     diagram_split = nil, -- the side of a new diagram window from the last 'diagram --split' (default "above")
     sheet_pending = {}, -- { timer, step }: the debounced 'sheet goto' that waits to start (see "Sheet link")
@@ -268,7 +270,7 @@ local function file_win(w)
 end
 
 local function usable_tour_win(w)
-  return file_win(w) and not is_diff_tab(api.nvim_win_get_tabpage(w))
+  return file_win(w) and not is_diff_tab(api.nvim_win_get_tabpage(w)) and not vim.w[w].nvtour_diff_old -- not the old side of a split
 end
 
 --- True for the read-only buffer of a diagram.
@@ -325,7 +327,7 @@ local function tour_win(buf, create)
   end
   local anchor = -1
   for _, w in ipairs(api.nvim_tabpage_list_wins(tab)) do
-    if is_normal_win(w) and w ~= S.panel.win and w ~= S.card.win then
+    if is_normal_win(w) and w ~= S.panel.win and w ~= S.card.win and not vim.w[w].nvtour_diff_old then
       anchor = w
       break
     end
@@ -410,7 +412,7 @@ diagram_win = function(buf, create, split)
   end
   if not anchor then
     for _, w in ipairs(api.nvim_tabpage_list_wins(tab)) do
-      if is_normal_win(w) and w ~= S.panel.win and w ~= S.card.win then
+      if is_normal_win(w) and w ~= S.panel.win and w ~= S.card.win and not vim.w[w].nvtour_diff_old then
         anchor = w
         break
       end
@@ -1615,6 +1617,7 @@ local function apply_folds(buf, win)
     end
     pcall(api.nvim_win_set_cursor, win, cursor)
   end)
+  dv.split_folds() -- the old side of a split gets the same folds
 end
 
 local function unfocus_buf(buf)
@@ -1641,6 +1644,7 @@ local function unfocus_buf(buf)
     end
   end
   S.focus[buf] = nil
+  dv.split_folds()
 end
 
 api.nvim_create_autocmd("BufWinEnter", {
@@ -1762,15 +1766,25 @@ local function panel_shown()
 end
 
 --- Give the code window and a diagram window beside it (split left or right) the same width, after
---- the panel took or gave back columns.
+--- the panel took or gave back columns. The same for the two windows of a split view (see "Diff
+--- steps: the split view"), which are then drawn again for their widths.
 local function balance_side_diagram()
+  local st = S.dv_split
+  if st and valid_win(st.win) and valid_win(st.tour_win) then
+    local total = api.nvim_win_get_width(st.win) + api.nvim_win_get_width(st.tour_win)
+    if api.nvim_win_get_width(st.win) ~= math.floor(total / 2) then
+      pcall(api.nvim_win_set_width, st.win, math.floor(total / 2))
+      dv.split_redraw(st.tour_win)
+      dv.split_sync()
+    end
+  end
   local code = tour_win()
   if not code then
     return
   end
   for _, w in ipairs(api.nvim_tabpage_list_wins(api.nvim_win_get_tabpage(code))) do
     local side = vim.w[w].nvtour_diagram_split
-    if (side == "left" or side == "right") and is_diagram_buf(api.nvim_win_get_buf(w)) then
+    if (side == "left" or side == "right") and is_diagram_buf(api.nvim_win_get_buf(w)) and not vim.w[w].nvtour_diff_old then
       local total = api.nvim_win_get_width(w) + api.nvim_win_get_width(code)
       pcall(api.nvim_win_set_width, w, math.floor(total / 2))
       return
@@ -2774,9 +2788,10 @@ end
 -- view the old lines of each block are virtual lines above its anchor row. Other steps get one
 -- collapsed line in the inline view.
 
---- How a view is drawn: split is drawn as inline for now.
+--- How a view is drawn: split draws the marks of flip in the tour window (its old lines are in a
+--- window of their own, see "Diff steps: the split view").
 function dv.draw_mode(view)
-  return view == "flip" and "flip" or "inline"
+  return (view == "flip" or view == "split") and view or "inline"
 end
 
 --- False when vim.g.nvtour_diff_bg is false: no tint on the lines (the words and signs stay).
@@ -3262,6 +3277,8 @@ render_step = function(step, win)
       local virt -- an old part that starts on a virtual line has its tag there (see dv.vparts)
       if p.old and L and next(L.virt) then
         p1, p2, virt = dv.real_lines(step, L, p)
+      elseif p.old and L and L.mode == "split" then
+        p1 = nil -- the old window shows it (dv.split_draw)
       end
       if p1 and not virt then
         part.add_tag(tags, p1 - 1, i, set)
@@ -4157,6 +4174,9 @@ local function sync_fire(buf)
     end
     render_panel()
     refocus_steps(buf) -- a focus from the steps follows the moved or lost steps
+    if S.dv_split and S.dv_split.new_buf == buf then
+      dv.split_sync() -- the diff changed: the old side and the fillers too
+    end
   end
   if focus then
     refold(buf)
@@ -5072,6 +5092,624 @@ local function scroll_to(step, win)
 end
 
 ---------------------------------------------------------------------------
+-- Diff steps: the split view
+---------------------------------------------------------------------------
+
+-- A diff step in the split view shows its base in a window of its own, on the left of the tour
+-- window: the old lines with the delete tint, the changed words and a "-" sign, between two rules.
+-- Filler lines (╱) make the rows of the two windows line up in the range (dv.align), and each view
+-- follows the other (dv.sync; not 'scrollbind': closed folds and virtual lines break it). The tour
+-- window keeps the marks of the flip view. While the window is open, S.dv_split = { win, tour_win,
+-- step, buf, new_buf, side, group, expect, cursor }: `buf` is the buffer of the old side, `new_buf`
+-- the buffer of the tour window, `side` the side of the tour window where the window is. nvtour made
+-- the window, so it may close it. dv.split_sync is the one place that opens, reuses, moves or closes it.
+
+--- The split that the current step needs now, or nil: { step, tour_win, ref, side } (`ref`: the
+--- entry of S.refs of the old side). The tour window is `win` (from make_current), else the one of
+--- the split, else the tour window of the step, when it shows the buffer of the step.
+function dv.split_want(win)
+  local step = S.tour.steps[S.tour.current]
+  if not (step and step.diff and not step.diff.missing and S.refs[step.diff.key]) then
+    return nil
+  end
+  local info = dv.info(step)
+  if not info or dv.view(step, info) ~= "split" then
+    return nil
+  end
+  local st = S.dv_split
+  for _, w in ipairs({ win or false, st and st.tour_win or false, tour_win(step.buf) or false }) do
+    if w and valid_win(w) and not vim.w[w].nvtour_diff_old and api.nvim_win_get_buf(w) == step.buf then
+      return { step = step, tour_win = w, ref = S.refs[step.diff.key], side = "left" }
+    end
+  end
+  return nil
+end
+
+--- The options of the old window `win` from the tour window `tw`, set again after each change of its
+--- buffer (a window has other local values for another buffer). `ref`: the base, for the winbar.
+function dv.split_options(win, tw, ref)
+  local function set(name, value)
+    api.nvim_set_option_value(name, value, { scope = "local", win = win })
+  end
+  for _, name in ipairs({ "number", "relativenumber", "signcolumn", "foldcolumn", "wrap", "linebreak", "list" }) do
+    set(name, api.nvim_get_option_value(name, { win = tw }))
+  end
+  set("cursorline", false) -- dv.split_cursor marks the line of the cursor of the tour window
+  set("scrollbind", false) -- dv.sync moves the views
+  set("cursorbind", false)
+  -- A winbar in both windows or in neither, so the rows line up.
+  local bar = api.nvim_get_option_value("winbar", { win = tw }) ~= ""
+  set("winbar", bar and ("%#NvtourVia# old @" .. sl_escape(ref)) or "")
+end
+
+--- Open the old window: `buf` in a split on `side` of the tour window `tw`, half as wide, without
+--- the focus (`ref`: the base). Returns the new S.dv_split.
+function dv.split_open(buf, tw, side, ref)
+  -- noautocmd: BufWinEnter would draw the steps of the buffer for this window.
+  local width = math.floor(api.nvim_win_get_width(tw) / 2)
+  local win = api.nvim_open_win(buf, false, { split = side, win = tw, width = width, noautocmd = true })
+  vim.w[win].nvtour_diff_old = true
+  dv.split_options(win, tw, ref)
+  local st = { win = win, tour_win = tw, buf = buf, side = side, group = api.nvim_create_augroup("nvtour_dv", { clear = true }) }
+  local function on(event, pattern, kind)
+    api.nvim_create_autocmd(event, { group = st.group, pattern = pattern, callback = function(ev)
+      pcall(_G.nvtour._dv_event, kind, ev) -- through _G: it survives a runtime upgrade
+    end })
+  end
+  on("WinClosed", { tostring(win), tostring(tw) }, "closed")
+  on("WinScrolled", nil, "scrolled")
+  on("CursorMoved", nil, "cursor")
+  S.dv_split = st
+  return st
+end
+
+--- Close the split: its state and autocmds first, then its marks and, unless `keep_win` (the window
+--- closes already), the window, when it is still the one that nvtour made.
+function dv.split_close(keep_win)
+  local st = S.dv_split
+  if not st then
+    return
+  end
+  S.dv_split = nil
+  pcall(api.nvim_del_augroup_by_id, st.group)
+  for _, b in ipairs({ st.buf or false, st.new_buf or false }) do
+    if b and valid_buf(b) then
+      api.nvim_buf_clear_namespace(b, S.ns_dv, 0, -1)
+    end
+  end
+  if not keep_win and valid_win(st.win) and vim.w[st.win].nvtour_diff_old then
+    if not pcall(api.nvim_win_close, st.win, false) then
+      vim.w[st.win].nvtour_diff_old = nil -- the last window of its tab: it is a normal window now
+    end
+  end
+end
+
+--- Draw the current step again in `tw` after the old window gave back its width.
+function dv.split_redraw(tw)
+  local step = S.tour.steps[S.tour.current]
+  if step and valid_win(tw) and valid_buf(step.buf) and api.nvim_buf_is_loaded(step.buf) and api.nvim_win_get_buf(tw) == step.buf then
+    render_step(step, tw)
+  end
+end
+
+--- Make the split what the current step needs (dv.split_want): open, reuse (another buffer for
+--- another base), move (another tour window) or close the old window, then draw it, align it and
+--- sync its view. `opts.win`: the tour window of make_current; `opts.early`: only the window
+--- (make_current draws the step after it, for the final width).
+function dv.split_sync(opts)
+  opts = opts or {}
+  local st = S.dv_split
+  if st and not (valid_win(st.win) and vim.w[st.win].nvtour_diff_old and valid_win(st.tour_win)) then
+    dv.split_close() -- one of its windows is gone
+    st = nil
+  end
+  local want = dv.split_want(opts.win)
+  if st and not (want and want.tour_win == st.tour_win and want.side == st.side) then
+    local tw = st.tour_win
+    dv.split_close()
+    st = nil
+    if not opts.early then
+      dv.split_redraw(tw) -- the tour window is wider again
+    end
+  end
+  if not want then
+    return
+  end
+  local buf = ensure_ref_buf(want.ref)
+  local opened = st == nil
+  if opened then
+    st = dv.split_open(buf, want.tour_win, want.side, want.step.diff.ref)
+  else
+    for _, b in ipairs({ st.buf, st.new_buf }) do
+      if b ~= buf and b ~= want.step.buf and valid_buf(b) then
+        api.nvim_buf_clear_namespace(b, S.ns_dv, 0, -1) -- the buffers of the step before
+      end
+    end
+    if api.nvim_win_get_buf(st.win) ~= buf then
+      api.nvim_win_call(st.win, function()
+        vim.cmd(("noautocmd keepalt keepjumps buffer %d"):format(buf))
+      end)
+      st.expect = nil
+    end
+  end
+  st.step, st.buf, st.new_buf = want.step, buf, want.step.buf
+  if opts.early then
+    return
+  end
+  if opened then
+    render_step(want.step, want.tour_win) -- the tour window is narrower now
+  end
+  dv.split_draw()
+  if opened then
+    scroll_to(want.step, want.tour_win) -- with the fillers
+  end
+  dv.sync(st.tour_win)
+end
+
+--- The marks of the old lines of `step` (layout `L`) in the old buffer `buf`: on the old lines of
+--- each block the tint, the changed words and "-"; the old parts (the text, the "(a)" tag, the dim
+--- of a focus, as render_step draws them on the new lines) and the --expect texts in o1-o2.
+function dv.split_marks(step, L, buf)
+  local function add(row, opts, col)
+    api.nvim_buf_set_extmark(buf, S.ns_dv, row, col or 0, opts)
+  end
+  local count = api.nvim_buf_line_count(buf)
+  for _, blk in ipairs(L.blocks) do
+    for a = blk.a1, math.min(blk.a2, count) do
+      -- A highlight of the whole line, below the words (a line_hl_group would hide them).
+      if dv.bg() then
+        add(a - 1, { end_row = a, end_col = 0, hl_group = "NvtourDiffDelete", hl_eol = true, priority = 110 })
+      end
+      add(a - 1, { sign_text = "-", sign_hl_group = "NvtourDiffSignDelete", priority = 100 })
+      local p = blk.pa[a]
+      for _, sp in ipairs(p and p.words and p.words.a or {}) do
+        add(a - 1, { end_col = sp[2], hl_group = "NvtourDiffDeleteText", priority = 130 }, sp[1])
+      end
+    end
+  end
+  local tags, set, lit = {}, part.focused(step), {}
+  for i, p in ipairs(step.parts or {}) do
+    if p.old then
+      part.add_tag(tags, p.a1, i, set)
+      for a = p.a1, math.min(p.a2, count) do
+        if set and set[i] and not p.text then
+          lit[a] = true
+        elseif set and set[i] and lit[a] ~= true then
+          lit[a] = lit[a] or {}
+        end
+        for _, sp in ipairs(dv.find(L.old[a] or "", p.text and { p.text })) do
+          add(a - 1, { end_col = sp[2], hl_group = "NvtourPartText", priority = 140 }, sp[1])
+          if set and set[i] and type(lit[a]) == "table" then
+            table.insert(lit[a], sp)
+          end
+        end
+      end
+    end
+  end
+  local expects = part.expect_list(step.expect)
+  for a = L.info.o1, math.min(L.info.o2, count) do
+    local line = L.old[a] or ""
+    for _, sp in ipairs(dv.find(line, expects)) do
+      add(a - 1, { end_col = sp[2], hl_group = "NvtourMark" .. cap(step.role), priority = 150 }, sp[1])
+    end
+    if set and lit[a] ~= true then
+      local spans, col = lit[a] or {}, 0
+      table.sort(spans, function(x, y)
+        return x[1] < y[1]
+      end)
+      for _, sp in ipairs(spans) do
+        if sp[1] > col then
+          add(a - 1, { end_col = sp[1], hl_group = "NvtourDim", priority = 200 }, col)
+        end
+        col = math.max(col, sp[2])
+      end
+      if #line > col then
+        add(a - 1, { end_col = #line, hl_group = "NvtourDim", priority = 200 }, col)
+      end
+    end
+  end
+  for a, chunks in pairs(tags) do
+    if a <= count then
+      add(a - 1, { virt_text = chunks, virt_text_pos = "eol" })
+    end
+  end
+end
+
+--- The rules of the old range of `step` (layout `L`) in the old window `win`, as the "rules" range
+--- style draws them: "── old @REF · O1-O2 ───" above o1, and "─────" below o2.
+function dv.split_rules(step, L, win)
+  local wi = vim.fn.getwininfo(win)[1]
+  local room = wi.width - wi.textoff
+  local limit = note_width_limit()
+  local inner = math.max(10, limit and math.min(room, limit + 4) or room)
+  local B = "NvtourFrame" .. cap(step.role)
+  local o1, o2 = L.info.o1, L.info.o2
+  local at = o2 < o1 and "no lines" or (o1 == o2 and tostring(o1) or (o1 .. "-" .. o2))
+  local head, w = clip_chunks({ { ("old @%s · %s"):format(step.diff.ref, at), B } }, inner - 8)
+  local top = vim.list_extend(gutter_chunks(wi.textoff, nil, step.role, plain_hl), { { "── ", B } })
+  vim.list_extend(top, head)
+  top[#top + 1] = { " " .. ("─"):rep(math.max(1, inner - 4 - w)), B }
+  local bottom = vim.list_extend(gutter_chunks(wi.textoff, nil, step.role, plain_hl), { { ("─"):rep(inner), B } })
+  return top, bottom
+end
+
+--- `n` filler lines for `win`: "╱" to the window edge, after a blank gutter.
+function dv.fillers(win, n)
+  local wi = vim.fn.getwininfo(win)[1]
+  local line = { { ("╱"):rep(math.max(1, wi.width - wi.textoff)), "NvtourDiffFiller" } }
+  if wi.textoff > 0 then
+    table.insert(line, 1, { (" "):rep(wi.textoff), "NvtourDiffFiller" })
+  end
+  local out = {}
+  for i = 1, n do
+    out[i] = line
+  end
+  return out
+end
+
+--- The anchors of the split of `step` (layout `L`): pairs { new line, old line } that must be on the
+--- same screen row. l1 and o1; each unchanged line of the range and its old line; the start of each
+--- block and the line after it on both sides (an empty side has both at the same line); in a block,
+--- the two lines of each pair and the lines after them; l2 + 1 and o2 + 1. In order on both sides.
+function dv.split_anchors(step, L)
+  local out = {}
+  local function push(b, a)
+    local last = out[#out]
+    if last then
+      b, a = math.max(b, last[1]), math.max(a, last[2])
+      if last[1] == b and last[2] == a then
+        return
+      end
+    end
+    out[#out + 1] = { b, a }
+  end
+  push(step.l1, L.info.o1)
+  local b = step.l1
+  for _, blk in ipairs(L.blocks) do
+    local s = blk.n1 <= blk.n2 and blk.n1 or blk.anchor
+    for x = b, s - 1 do
+      push(x, dv.map(L.hunks, x))
+    end
+    push(s, blk.a1)
+    for x = blk.n1, blk.n2 do
+      local p = blk.pb[x]
+      if p then
+        push(p.b, p.a)
+        push(p.b + 1, p.a + 1)
+      end
+    end
+    b = blk.n1 <= blk.n2 and (blk.n2 + 1) or blk.anchor
+    push(b, blk.a2 + 1)
+  end
+  for x = b, step.l2 do
+    push(x, dv.map(L.hunks, x))
+  end
+  push(step.l2 + 1, L.info.o2 + 1)
+  return out
+end
+
+--- The screen row of the text of line `r` in `win`, from the top of the virtual lines above line
+--- `from` (r >= from; past the last line: all the rows), and the virtual lines above it (past the
+--- last line: those below the last line).
+function dv.row_at(win, r, from)
+  local n = api.nvim_buf_line_count(api.nvim_win_get_buf(win))
+  local s = math.min(from, n) - 1
+  local function height(e)
+    local ok, h = pcall(api.nvim_win_text_height, win, { start_row = s, end_row = e })
+    return ok and h.all or 0
+  end
+  if r > n then
+    local all = height(nil)
+    return all, all - height(n - 1)
+  end
+  local all, fill = rows_of(win, r - 1)
+  return height(r - 1) - (all - fill), fill
+end
+
+--- Put filler lines so that the anchors (dv.split_anchors) of the split `st` (layout `L`) are on
+--- the same rows in both windows: for each anchor, the difference of the rows from the first one
+--- (with the virtual lines above it) goes as filler above the anchor of the shorter side. The rows are
+--- measured once, before any filler. `put(buf, line, lines, first)` adds virtual lines above a line.
+function dv.align(st, L, put)
+  local anchors = dv.split_anchors(st.step, L)
+  -- The pairs that dv.sync puts on one row: not an anchor whose next one has the same line on a
+  -- side (an empty side of a block), as the filler of the next one goes above that line.
+  st.anchors = {}
+  for k, an in ipairs(anchors) do
+    local nxt = anchors[k + 1]
+    if not (nxt and (nxt[1] == an[1] or nxt[2] == an[2])) then
+      st.anchors[#st.anchors + 1] = an
+    end
+  end
+  local rows = {}
+  local f = anchors[1]
+  for k, an in ipairs(anchors) do
+    rows[k] = { dv.row_at(st.tour_win, an[1], f[1]), dv.row_at(st.win, an[2], f[2]) }
+  end
+  local _, fill_new = dv.row_at(st.tour_win, f[1], f[1])
+  local _, fill_old = dv.row_at(st.win, f[2], f[2])
+  local base_new, base_old = rows[1][1] - fill_new, rows[1][2] - fill_old
+  local add_new, add_old = 0, 0 -- the fillers so far
+  for k, an in ipairs(anchors) do
+    local y_new, y_old = rows[k][1] - base_new + add_new, rows[k][2] - base_old + add_old
+    if y_new < y_old then
+      put(st.new_buf, an[1], dv.fillers(st.tour_win, y_old - y_new), k == 1)
+      add_new = add_new + y_old - y_new
+    elseif y_old < y_new then
+      put(st.buf, an[2], dv.fillers(st.win, y_new - y_old), k == 1)
+      add_old = add_old + y_new - y_old
+    end
+  end
+end
+
+--- Draw the split: the old side (dv.split_marks, the rules), the folds, the fillers, the cursor line.
+--- The marks are in S.ns_dv, scoped to the two windows; they are cleared in both buffers first.
+function dv.split_draw()
+  local st = S.dv_split
+  if not (st and valid_win(st.win) and valid_win(st.tour_win)) then
+    return
+  end
+  local step, win, tw, ob, nb = st.step, st.win, st.tour_win, st.buf, st.new_buf
+  for _, b in ipairs({ ob, nb }) do
+    if valid_buf(b) then
+      api.nvim_buf_clear_namespace(b, S.ns_dv, 0, -1)
+    end
+  end
+  st.cursor = nil
+  local L = valid_buf(ob) and api.nvim_win_get_buf(win) == ob and api.nvim_win_get_buf(tw) == nb and dv.layout(step)
+  if not L then
+    return
+  end
+  pcall(api.nvim__ns_set, S.ns_dv, { wins = { win, tw } }) -- without it: on all windows of the buffers
+  dv.split_options(win, tw, step.diff.ref)
+  dv.split_folds()
+  dv.split_marks(step, L, ob)
+  -- The virtual lines of a buffer: one extmark per line (or below the last line), so their order is ours.
+  local V = { [ob] = {}, [nb] = {} }
+  local function put(buf, r, lines, first)
+    local count = api.nvim_buf_line_count(buf)
+    local key = r <= count and r or "end"
+    local e = V[buf][key] or { lines = {} }
+    V[buf][key] = e
+    e.lines = first and vim.list_extend(vim.list_extend({}, lines), e.lines) or vim.list_extend(e.lines, lines)
+    e.id = api.nvim_buf_set_extmark(buf, S.ns_dv, key == "end" and count - 1 or r - 1, 0,
+      { id = e.id, virt_lines = e.lines, virt_lines_above = key ~= "end", virt_lines_leftcol = true })
+  end
+  local top, bottom = dv.split_rules(step, L, win)
+  put(ob, L.info.o1, { top })
+  put(ob, L.info.o2 + 1, { bottom })
+  dv.align(st, L, put)
+  dv.split_cursor()
+end
+
+--- The cursor line of the tour window, mapped to the old side, as a CursorLine highlight in the old
+--- buffer (below the tint). The cursor of the old window does not move: that would scroll it.
+function dv.split_cursor()
+  local st = S.dv_split
+  if not (st and valid_win(st.tour_win) and valid_buf(st.buf)) then
+    return
+  end
+  if st.cursor then
+    pcall(api.nvim_buf_del_extmark, st.buf, S.ns_dv, st.cursor)
+    st.cursor = nil
+  end
+  local hunks = api.nvim_win_get_buf(st.tour_win) == st.new_buf and dv.buf_hunks(st.new_buf, st.step.diff)
+  if not hunks then
+    return
+  end
+  local n = api.nvim_buf_line_count(st.buf)
+  local a = math.max(1, math.min(dv.map(hunks, api.nvim_win_get_cursor(st.tour_win)[1]), n))
+  st.cursor = api.nvim_buf_set_extmark(st.buf, S.ns_dv, a - 1, 0, { end_row = a, end_col = 0, hl_group = "CursorLine", hl_eol = true, priority = 90 })
+end
+
+--- Make the closed folds of the tour window in the old window: each one mapped through the hunks
+--- to old lines, as manual folds (nvtour made the window: its options are not saved).
+function dv.split_folds()
+  local st = S.dv_split
+  if not (st and valid_win(st.win) and valid_win(st.tour_win)) or api.nvim_win_get_buf(st.tour_win) ~= st.new_buf
+    or api.nvim_win_get_buf(st.win) ~= st.buf then
+    return
+  end
+  local hunks = dv.buf_hunks(st.new_buf, st.step.diff)
+  if not hunks then
+    return
+  end
+  local n, on = api.nvim_buf_line_count(st.new_buf), api.nvim_buf_line_count(st.buf)
+  local closed = api.nvim_win_call(st.tour_win, function()
+    local out, l = {}, 1
+    while vim.wo.foldenable and l <= n do
+      local e = vim.fn.foldclosedend(l)
+      if e ~= -1 then
+        out[#out + 1] = { l, e }
+        l = e + 1
+      else
+        l = l + 1
+      end
+    end
+    return out
+  end)
+  api.nvim_win_call(st.win, function()
+    local cursor = api.nvim_win_get_cursor(st.win)
+    for name, value in pairs({ foldmethod = "manual", foldenable = #closed > 0, foldminlines = 0, foldlevel = 0 }) do
+      api.nvim_set_option_value(name, value, { scope = "local", win = st.win })
+    end
+    pcall(vim.cmd, "normal! zE")
+    for _, f in ipairs(closed) do
+      local a1 = math.max(1, math.min(dv.map(hunks, f[1]), on))
+      local a2 = f[2] >= n and on or math.min(dv.map(hunks, f[2] + 1) - 1, on)
+      if a2 >= a1 then
+        vim.cmd(("%d,%dfold"):format(a1, a2))
+        vim.cmd(("%d,%dfoldclose"):format(a1, a2))
+      end
+    end
+    pcall(api.nvim_win_set_cursor, st.win, cursor)
+  end)
+end
+
+--- The line of the cursor of `win` (now `lnum`) in the view that starts at line `top`: it stays when
+--- it is in the view, else it goes `scrolloff` lines below `top` (nvim would scroll back to it).
+function dv.in_view(win, lnum, top)
+  local height = api.nvim_win_get_height(win)
+  local so = math.min(api.nvim_get_option_value("scrolloff", { win = win }), math.floor((height - 1) / 2))
+  if lnum >= top + so then
+    local ok, h = pcall(api.nvim_win_text_height, win, { start_row = top - 1, end_row = lnum - 1 })
+    if ok and h.all <= height - so then
+      return lnum
+    end
+  end
+  return math.min(top + so, api.nvim_buf_line_count(api.nvim_win_get_buf(win)))
+end
+
+--- The row in `win` (0 = the first row of the window) of the text of line `l` in the view `v`
+--- (winsaveview); past the last line: the row after all the lines.
+function dv.view_row(win, v, l)
+  local n = api.nvim_buf_line_count(api.nvim_win_get_buf(win))
+  local _, fill_top = rows_of(win, v.topline - 1)
+  local hidden = fill_top - v.topfill -- the virtual lines above the top line that the view does not show
+  local ok, h = pcall(api.nvim_win_text_height, win, { start_row = v.topline - 1, end_row = l <= n and (l - 1) or nil })
+  local upto = ok and h.all or 0
+  if l > n then
+    return upto - hidden
+  end
+  local all, fill = rows_of(win, l - 1)
+  return upto - (all - fill) - hidden
+end
+
+--- The view (topline, topfill) of `win` that puts the text of line `l` on row `r`, or as near as
+--- it can (a wrapped line is not cut; above line 1 there is nothing).
+function dv.place(win, l, r)
+  return api.nvim_win_call(win, function()
+    local top = l
+    local _, fill = rows_of(win, top - 1)
+    if r <= fill then
+      return { topline = top, topfill = r }
+    end
+    local need = r - fill
+    while top > 1 do
+      local prev = top - 1
+      local fold = vim.fn.foldclosed(prev)
+      local h = 1
+      if fold ~= -1 then
+        prev = fold
+      else
+        local all, f = rows_of(win, prev - 1)
+        h = all - f
+      end
+      top, need = prev, need - h
+      _, fill = rows_of(win, top - 1)
+      if need <= fill then
+        return { topline = top, topfill = math.max(0, need) }
+      end
+      need = need - fill
+    end
+    return { topline = 1, topfill = fill }
+  end)
+end
+
+--- The other window of the split follows the view of `src` (the tour window or the old window).
+--- When an anchor of the range (dv.split_anchors: the pairs of lines on one row) is in the view of
+--- `src`, the first one gets the same row in the other window. Else the top line of `src` is
+--- mapped through the hunks, with as many virtual lines above it shown as `src` shows (close
+--- enough outside the range). The view that it gets is in S.dv_split.expect: the WinScrolled of that
+--- window with exactly that view is ignored (it comes after the redraw), so the two windows do not
+--- move each other in a loop.
+function dv.sync(src)
+  local st = S.dv_split
+  if not (st and valid_win(st.win) and valid_win(st.tour_win)) or (src ~= st.win and src ~= st.tour_win) then
+    return
+  end
+  if api.nvim_win_get_buf(st.win) ~= st.buf or api.nvim_win_get_buf(st.tour_win) ~= st.new_buf then
+    return -- the fade of a jump shows another buffer for a moment
+  end
+  local v = api.nvim_win_call(src, vim.fn.winsaveview)
+  local e = st.expect
+  if e and e.win == src then
+    st.expect = nil
+    if e.topline == v.topline and e.topfill == v.topfill and e.leftcol == v.leftcol then
+      return -- the echo of the last sync
+    end
+  end
+  local hunks = dv.buf_hunks(st.new_buf, st.step.diff)
+  if not hunks then
+    return
+  end
+  local back = src == st.win -- from the old side to the new side
+  local other = back and st.tour_win or st.win
+  local n, n_src = api.nvim_buf_line_count(api.nvim_win_get_buf(other)), api.nvim_buf_line_count(api.nvim_win_get_buf(src))
+  local want
+  local height = api.nvim_win_get_height(src)
+  for _, an in ipairs(st.anchors or {}) do
+    local s, o = an[back and 2 or 1], an[back and 1 or 2]
+    if s >= v.topline and s <= n_src and o <= n then
+      local r = dv.view_row(src, v, s)
+      if r >= 0 and r < height then
+        want = dv.place(other, o, r)
+      end
+      break
+    end
+  end
+  if not want then
+    local top = math.max(1, math.min(dv.map(hunks, v.topline, back), n))
+    local _, fill_src = rows_of(src, v.topline - 1)
+    local _, fill = rows_of(other, top - 1)
+    want = { topline = top, topfill = math.max(0, fill - (fill_src - v.topfill)) }
+  end
+  want.leftcol = v.leftcol
+  local now = api.nvim_win_call(other, vim.fn.winsaveview)
+  if now.topline == want.topline and now.topfill == want.topfill and now.leftcol == want.leftcol then
+    return
+  end
+  want.lnum = dv.in_view(other, now.lnum, want.topline)
+  api.nvim_win_call(other, function()
+    vim.fn.winrestview(want)
+    now = vim.fn.winsaveview()
+  end)
+  st.expect = { win = other, topline = now.topline, topfill = now.topfill, leftcol = now.leftcol }
+end
+
+--- The autocmds of the split (`kind`, the event `ev`): a scroll of one of its windows, a move of the
+--- cursor, a window that closes. When the user closes the old window, the step gets the inline view
+--- (S.dv_override), so it does not open again for that step.
+function dv.split_event(kind, ev)
+  local st = S.dv_split
+  if not st then
+    return
+  end
+  if kind == "scrolled" then
+    for _, w in ipairs({ st.win, st.tour_win }) do
+      if vim.v.event[tostring(w)] and S.dv_split == st then
+        dv.sync(w)
+      end
+    end
+  elseif kind == "cursor" then
+    if api.nvim_get_current_win() == st.tour_win then
+      dv.split_cursor()
+    end
+  elseif kind == "closed" and tonumber(ev.match) == st.win then
+    S.dv_override[st.step] = "inline"
+    local tw = st.tour_win
+    dv.split_close(true)
+    vim.schedule(function() -- the window is gone then: the tour window has its width
+      dv.split_redraw(tw)
+      side.render()
+    end)
+  elseif kind == "closed" and tonumber(ev.match) == st.tour_win then
+    vim.schedule(function()
+      if S.dv_split == st then
+        dv.split_close()
+      end
+    end)
+  end
+end
+
+-- Through _G for the autocmds of the split, and for the tests (WinScrolled needs a UI).
+M._dv_event = dv.split_event
+function M._dv_sync(win)
+  dv.sync(win)
+  return S.dv_split and S.dv_split.expect or vim.NIL
+end
+
+---------------------------------------------------------------------------
 -- Keymaps / tour lifecycle
 ---------------------------------------------------------------------------
 
@@ -5411,6 +6049,7 @@ local function reset(keep_panel)
   sheet_cancel()
   follow.cancel_all()
   peek.close()
+  dv.split_close() -- first: its state goes before its window, so WinClosed sets no view
   for buf in pairs(S.sync_timers) do
     sync_cancel(buf)
   end
@@ -5534,12 +6173,16 @@ local function make_current(step, win, opts)
   end
   set_winbar(win) -- before the note is wrapped and the view is computed: it takes a row
   side.render() -- the card opens before the step is drawn, so the rules have the final width
+  dv.split_sync({ win = win, early = true }) -- the old window of a split too
   render_step(step, win)
+  dv.split_sync({ win = win }) -- its marks and the fillers (scroll_to counts them), and its view
   if opts.scroll then
     scroll_to(step, win)
+    dv.sync(win)
     S.follow_jump = { win = win, buf = step.buf, line = step.l1 }
     local function done()
       anim.flash(step)
+      dv.sync(win)
     end
     if not anim.start(step, win, opts.from, done) then
       done()
@@ -5614,7 +6257,7 @@ end
 --- True for a window whose cursor can follow: a file window or a diagram window (not the panel, not a
 --- window of a diff tab) that shows a buffer with a step.
 function follow.win(win)
-  if not is_normal_win(win) or win == S.panel.win or is_diff_tab(api.nvim_win_get_tabpage(win)) then
+  if not is_normal_win(win) or win == S.panel.win or is_diff_tab(api.nvim_win_get_tabpage(win)) or vim.w[win].nvtour_diff_old then
     return false
   end
   local buf = api.nvim_win_get_buf(win)
@@ -5879,6 +6522,9 @@ function peek.step_at_cursor(win)
   if win == S.panel.win then
     return S.tour.steps[S.panel.line_map[line] or 0]
   end
+  if vim.w[win].nvtour_diff_old then
+    return S.tour.steps[S.tour.current] -- the old side of the split shows the current step
+  end
   local buf = api.nvim_win_get_buf(win)
   sync_buf(buf)
   return follow.step_at(buf, line)
@@ -5944,6 +6590,7 @@ local function rerender_all()
     end
   end
   refocus_all_steps() -- the steps of a file changed: so do the folds of a focus from the steps
+  dv.split_sync() -- the current step can have another view, or be another step
 end
 
 --- Draw the code and the card again after the view or the range style changed, and scroll the
@@ -5958,6 +6605,7 @@ function side.refresh()
       scroll_to(step, win)
     end
   end
+  dv.split_sync()
   render_panel()
 end
 
@@ -6043,6 +6691,9 @@ end
 function part.redraw(step)
   if valid_buf(step.buf) and api.nvim_buf_is_loaded(step.buf) then
     render_step(step, tour_win(step.buf))
+  end
+  if S.dv_split and S.dv_split.step == step then
+    dv.split_draw() -- its old parts
   end
   part.card_marks()
 end
@@ -7493,6 +8144,7 @@ H.status = function()
     view = side.view(),
     range_style = side.style_name(),
     card = side.shown(),
+    split = S.dv_split and { win = S.dv_split.win, step = S.dv_split.step.n } or nil,
     follow = follow.on(),
     animate = anim.on(),
     keys = installed_keys(),
@@ -8625,6 +9277,9 @@ api.nvim_create_autocmd("BufWinEnter", {
   group = aug,
   callback = function(ev)
     local win = api.nvim_get_current_win()
+    if vim.w[win].nvtour_diff_old then
+      return -- the old side of a split: its marks are not those of the steps
+    end
     for _, s in ipairs(S.tour.steps) do
       if s.buf == ev.buf and s.drawn_win ~= win and valid_buf(s.buf) and api.nvim_buf_is_loaded(s.buf) then
         pcall(render_step, s, win)
@@ -8658,7 +9313,7 @@ api.nvim_create_autocmd("WinResized", {
     end
     local shown = {}
     for _, w in ipairs(vim.v.event.windows or {}) do
-      if valid_win(w) then
+      if valid_win(w) and not vim.w[w].nvtour_diff_old then
         shown[api.nvim_win_get_buf(w)] = w
       end
     end
@@ -8670,6 +9325,9 @@ api.nvim_create_autocmd("WinResized", {
     end
     if side.shown() and shown[S.card.buf] then
       pcall(side.render) -- the rules of the card are as wide as its window
+    end
+    if S.dv_split then
+      pcall(dv.split_sync) -- wrapped lines change the fillers
     end
   end,
 })
