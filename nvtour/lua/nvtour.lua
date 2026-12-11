@@ -43,6 +43,7 @@ local function new_state()
     dv_cache = {}, -- [buf] = { tick, by = { [base key] = hunks } }: the diffs of the buffer (see "Diff steps")
     dv_override = setmetatable({}, { __mode = "k" }), -- [step] = the view that the reader chose for it
     dv_split = nil, -- { win, tour_win, step, buf, new_buf, group, expect, cursor }: the window of the split view
+    dv_flip = nil, -- { step, win, shadow }: the tour window shows the old code of the step (see "Diff steps: flip")
     diagrams = {}, -- [name] = { name, file, buf, lines, header, links = { { text, file, l1, l2 } } }
     diagram_split = nil, -- the side of a new diagram window from the last 'diagram --split' (default "above")
     sheet_pending = {}, -- { timer, step }: the debounced 'sheet goto' that waits to start (see "Sheet link")
@@ -91,6 +92,7 @@ local DEFAULT_KEYS = {
   card = "<leader>ws",
   range_style = "<leader>wr",
   diff_view = "<leader>wd",
+  flip = "<leader>wf",
   animate = "<leader>wa",
   part_next = "]r",
   part_prev = "[r",
@@ -712,15 +714,16 @@ function part.specs(step)
 end
 
 --- The focused parts of `step` as a set { [k] = true } (]r: one part; a link in the card: all the
---- parts of the link), or nil. S.part_focus is { step, ks = sorted numbers, card }.
+--- parts of the link), or nil. S.part_focus is { step, ks = sorted numbers, card }. The shadow of a
+--- flip has the focus of its step, without the parts that it leaves out.
 function part.focused(step)
   local f = S.part_focus
-  if not (f and f.step == step and S.tour.current == step.n and step.parts) then
+  if not (f and f.step == (step.shadow_of or step) and S.tour.current == step.n and step.parts) then
     return nil
   end
   local set = {}
   for _, k in ipairs(f.ks) do
-    if step.parts[k] then
+    if step.parts[k] and not step.parts[k].gone then
       set[k] = true
     end
   end
@@ -1827,7 +1830,7 @@ local side = {
 -- (KEYS.tour) are installed when a tour starts and removed by clear. The keys of the marks
 -- (KEYS.always) stay while the runtime is loaded (see "Marks").
 local KEYS = {
-  tour = { "next", "prev", "first", "last", "panel", "clear", "next_chapter", "prev_chapter", "peek", "view", "card", "range_style", "diff_view", "animate", "part_next", "part_prev" },
+  tour = { "next", "prev", "first", "last", "panel", "clear", "next_chapter", "prev_chapter", "peek", "view", "card", "range_style", "diff_view", "flip", "animate", "part_next", "part_prev" },
   always = { "mark", "mark_note" },
 }
 
@@ -1886,6 +1889,7 @@ end
 
 --- The chapter that starts at `step` (nil: none); with no step, the pending chapter.
 local function chapter_at(step)
+  step = step and step.shadow_of or step -- the shadow of a flip is drawn as its step
   for _, c in ipairs(chapters()) do
     if c.step == step then
       return c
@@ -2522,7 +2526,7 @@ local function next_lines(step, width)
     { link_loc(nxt, step), "NvtourViaLoc" },
   }
   local src = source_of(nxt)
-  if via and src ~= step then
+  if via and src ~= (step.shadow_of or step) then
     segs[#segs + 1] = { " (from ", "NvtourVia" }
     segs[#segs + 1] = { tostring(src.n), "NvtourSign" .. cap(src.role) }
     segs[#segs + 1] = { ")", "NvtourVia" }
@@ -2809,7 +2813,8 @@ end
 --- blocks, sign, virt }. A block is a run of adjacent items: its old lines a1-a2, its new lines b1-b2
 --- and those in the range n1-n2, its anchor row (the first new line in the range; a pure deletion:
 --- the line after it) and its pairs by old line (pa) and by new line (pb). sign: [new line] = "~" or
---- "+"; virt: [old line] = its block, for the old lines that are virtual lines (inline only).
+--- "+"; osign: [old line] = "-" for the old lines of the blocks; virt: [old line] = its block, for the
+--- old lines that are virtual lines (inline only).
 function dv.layout(step)
   local info = dv.info(step)
   if not info then
@@ -2818,7 +2823,7 @@ function dv.layout(step)
   local view = dv.view(step, info)
   local hunks, new = dv.buf_hunks(step.buf, step.diff)
   local L = { info = info, view = view, mode = dv.draw_mode(view), hunks = hunks, old = dv.old_lines(step.diff), new = new,
-    blocks = {}, sign = {}, virt = {} }
+    blocks = {}, sign = {}, osign = {}, virt = {} }
   local last
   for _, it in ipairs(info.items) do
     local blk = L.blocks[#L.blocks]
@@ -2838,6 +2843,9 @@ function dv.layout(step)
     for b = blk.n1, blk.n2 do
       L.sign[b] = blk.pb[b] and "~" or "+"
     end
+    for a = blk.a1, blk.a2 do
+      L.osign[a] = "-"
+    end
     if L.mode == "inline" then
       for a = blk.a1, blk.a2 do
         L.virt[a] = blk
@@ -2849,14 +2857,15 @@ end
 
 --- Put the diff mark of new line `l` on `opts`, the extmark of the line (see render_step): the mark
 --- in the first cell of the sign (the second cell stays: the bar or the bracket). A sign has one
---- highlight group: the mark takes it, so the bar has the colour of the mark on these lines.
-function dv.line_opts(L, l, opts)
-  local mark = L.sign[l]
+--- highlight group: the mark takes it, so the bar has the colour of the mark on these lines. `old`:
+--- `l` is an old line (the shadow of a flip, see "Diff steps: flip"), its mark is "-".
+function dv.line_opts(L, l, opts, old)
+  local mark = (old and L.osign or L.sign)[l]
   if not mark then
     return
   end
   opts.sign_text = mark .. (opts.sign_text and vim.fn.strcharpart(opts.sign_text, 1, 1) or " ")
-  opts.sign_hl_group = mark == "~" and "NvtourDiffSignChange" or "NvtourDiffSignAdd"
+  opts.sign_hl_group = ({ ["~"] = "NvtourDiffSignChange", ["-"] = "NvtourDiffSignDelete" })[mark] or "NvtourDiffSignAdd"
 end
 
 --- The syntax chunks of the old lines of `step` (code_chunks), made once on the whole old file, so
@@ -3164,7 +3173,8 @@ end
 
 --- The lines of the card about the diff of `step`:
 ---   diff against base · 1a2b3c4d5e6f · +3 −2 ~1     (a new file: "· new file")
----   view inline (auto) · <leader>wd view
+---   view inline (auto) · <leader>wd view · <leader>wf flip
+---   old code @base · <leader>wf new code               (while it is flipped)
 function dv.card(step)
   local d, info = step.diff, dv.info(step)
   local view, from = dv.view(step, info)
@@ -3185,7 +3195,15 @@ function dv.card(step)
       line[#line + 1] = { S.keys[k[1]] .. " " .. k[2], "NvtourPanelProgress" }
     end
   end
-  return { head, line }
+  if not dv.flipped(step) then
+    return { head, line }
+  end
+  local flip = { { "old code ", "NvtourVia" }, { "@" .. d.ref, "NvtourVersion" } }
+  if S.keys.flip then
+    flip[3] = { " · ", "NvtourNoteBorder" }
+    flip[4] = { S.keys.flip .. " new code", "NvtourPanelProgress" }
+  end
+  return { head, line, flip }
 end
 
 --- Draw step marks. Only the current step gets the bar, the full note and the --expect marks; the
@@ -3214,6 +3232,7 @@ render_step = function(step, win)
   end
   local sided = side.on()
   local L = current and step.diff and dv.layout(step) or nil -- the diff of the current step
+  local O = current and step.shadow_of and dv.layout(step.shadow_of) or nil -- a flip: the old side of the step
   for l = step.l1, step.l2 do
     local sign = (current and not sided) and BAR_SIGN or nil
     if current and sided then
@@ -3227,8 +3246,13 @@ render_step = function(step, win)
     }
     if L then
       dv.line_opts(L, l, opts)
+    elseif O then
+      dv.line_opts(O, l, opts, true)
     end
     add(l - 1, opts)
+  end
+  if O then
+    dv.old_marks(O, add, api.nvim_buf_line_count(buf)) -- the tint and the changed words of the old lines
   end
   step.drawn_win = valid_win(win) and win or nil
   local top = L and dv.draw(step, L, win, add, not sided) -- the old lines above l1
@@ -3273,7 +3297,10 @@ render_step = function(step, win)
     end
     local lit = {} -- [line] = true (all of it is bright), or a list of the bright { s, e } (0-based)
     for i, p in ipairs(step.parts or {}) do
-      local p1, p2 = part.lines(step, p)
+      local p1, p2
+      if not p.gone then -- a part on changed lines is not on the old side of a flip (see dv.shadow)
+        p1, p2 = part.lines(step, p)
+      end
       local virt -- an old part that starts on a virtual line has its tag there (see dv.vparts)
       if p.old and L and next(L.virt) then
         p1, p2, virt = dv.real_lines(step, L, p)
@@ -4040,6 +4067,7 @@ local function rerender_buf(buf)
   if cur and cur.buf ~= buf and nxt and nxt.buf == buf and valid_buf(cur.buf) and api.nvim_buf_is_loaded(cur.buf) then
     render_step(cur, tour_win(cur.buf))
   end
+  dv.flip_redraw(buf) -- the shadow of a flip, when `buf` is its old buffer
 end
 
 --- The focus ranges of `buf` from their anchors. A range whose lines were all deleted is dropped.
@@ -4167,6 +4195,9 @@ local function sync_fire(buf)
   end
   local stale = sync_buf(buf)
   local focus = sync_focus(buf)
+  if S.dv_flip and S.dv_flip.step.buf == buf and S.dv_flip.step.stale then
+    dv.flip_end() -- an edit changed the step: its shadow is not right any more
+  end
   if stale then
     rerender_buf(buf)
     if qf_valid() then
@@ -4337,6 +4368,9 @@ function M.winbar()
   local at = step.ref and (" @" .. step.ref) or (step.diagram and (" · " .. doc_path(step))) or ""
   if step.diff then
     at = at .. " Δ " .. step.diff.ref
+    if dv.flip_win(api.nvim_get_current_win()) then
+      at = at .. " (old)" -- the flipped window shows the old code
+    end
   end
   local label = (step.label and step.label ~= "") and (" · " .. step.label) or ""
   -- In a %{} item the window of the bar is the current window (g:statusline_winid is not set).
@@ -5257,19 +5291,7 @@ function dv.split_marks(step, L, buf)
     api.nvim_buf_set_extmark(buf, S.ns_dv, row, col or 0, opts)
   end
   local count = api.nvim_buf_line_count(buf)
-  for _, blk in ipairs(L.blocks) do
-    for a = blk.a1, math.min(blk.a2, count) do
-      -- A highlight of the whole line, below the words (a line_hl_group would hide them).
-      if dv.bg() then
-        add(a - 1, { end_row = a, end_col = 0, hl_group = "NvtourDiffDelete", hl_eol = true, priority = 110 })
-      end
-      add(a - 1, { sign_text = "-", sign_hl_group = "NvtourDiffSignDelete", priority = 100 })
-      local p = blk.pa[a]
-      for _, sp in ipairs(p and p.words and p.words.a or {}) do
-        add(a - 1, { end_col = sp[2], hl_group = "NvtourDiffDeleteText", priority = 130 }, sp[1])
-      end
-    end
-  end
+  dv.old_marks(L, add, count, true)
   local tags, set, lit = {}, part.focused(step), {}
   for i, p in ipairs(step.parts or {}) do
     if p.old then
@@ -5314,6 +5336,27 @@ function dv.split_marks(step, L, buf)
   for a, chunks in pairs(tags) do
     if a <= count then
       add(a - 1, { virt_text = chunks, virt_text_pos = "eol" })
+    end
+  end
+end
+
+--- The marks of the old lines of the blocks of layout `L` with `add(row, opts, col)` (see render_step),
+--- in a buffer of `count` lines: the tint, the changed words and, with `sign`, "-" as a sign of its own
+--- (the shadow of a flip has it in the sign of the line, dv.line_opts).
+function dv.old_marks(L, add, count, sign)
+  for _, blk in ipairs(L.blocks) do
+    for a = blk.a1, math.min(blk.a2, count) do
+      -- A highlight of the whole line, below the words (a line_hl_group would hide them).
+      if dv.bg() then
+        add(a - 1, { end_row = a, end_col = 0, hl_group = "NvtourDiffDelete", hl_eol = true, priority = 110 })
+      end
+      if sign then
+        add(a - 1, { sign_text = "-", sign_hl_group = "NvtourDiffSignDelete", priority = 100 })
+      end
+      local p = blk.pa[a]
+      for _, sp in ipairs(p and p.words and p.words.a or {}) do
+        add(a - 1, { end_col = sp[2], hl_group = "NvtourDiffDeleteText", priority = 130 }, sp[1])
+      end
     end
   end
 end
@@ -5517,8 +5560,13 @@ function dv.split_folds()
   if not hunks then
     return
   end
-  local n, on = api.nvim_buf_line_count(st.new_buf), api.nvim_buf_line_count(st.buf)
-  local closed = api.nvim_win_call(st.tour_win, function()
+  dv.make_folds(st.win, dv.closed_folds(st.tour_win), hunks, api.nvim_buf_line_count(st.new_buf))
+end
+
+--- The closed folds { l1, l2 } of window `win`, in the buffer that it shows.
+function dv.closed_folds(win)
+  local n = api.nvim_buf_line_count(api.nvim_win_get_buf(win))
+  return api.nvim_win_call(win, function()
     local out, l = {}, 1
     while vim.wo.foldenable and l <= n do
       local e = vim.fn.foldclosedend(l)
@@ -5531,10 +5579,16 @@ function dv.split_folds()
     end
     return out
   end)
-  api.nvim_win_call(st.win, function()
-    local cursor = api.nvim_win_get_cursor(st.win)
+end
+
+--- Make the folds `closed` of the new side (a buffer of `n` lines) in window `win`, which shows the
+--- old side: each one mapped through the hunks to old lines, as manual folds. No closed folds: no folds.
+function dv.make_folds(win, closed, hunks, n)
+  local on = api.nvim_buf_line_count(api.nvim_win_get_buf(win))
+  api.nvim_win_call(win, function()
+    local cursor = api.nvim_win_get_cursor(win)
     for name, value in pairs({ foldmethod = "manual", foldenable = #closed > 0, foldminlines = 0, foldlevel = 0 }) do
-      api.nvim_set_option_value(name, value, { scope = "local", win = st.win })
+      api.nvim_set_option_value(name, value, { scope = "local", win = win })
     end
     pcall(vim.cmd, "normal! zE")
     for _, f in ipairs(closed) do
@@ -5545,7 +5599,7 @@ function dv.split_folds()
         vim.cmd(("%d,%dfoldclose"):format(a1, a2))
       end
     end
-    pcall(api.nvim_win_set_cursor, st.win, cursor)
+    pcall(api.nvim_win_set_cursor, win, cursor)
   end)
 end
 
@@ -5739,6 +5793,180 @@ function M._dv_sync(win)
 end
 
 ---------------------------------------------------------------------------
+-- Diff steps: flip
+---------------------------------------------------------------------------
+
+-- The flip key swaps the tour window between the new code of the current diff step and its old code
+-- (the ref buffer of the base), in place. On the old side the step is drawn as a shadow step: a step
+-- on the old range o1-o2 that takes all other fields from the step (dv.shadow), so render_step draws
+-- its note, rules, marker, "next" line and range style as on the step, and the marks of the old lines
+-- (dv.old_marks). The card and the note do not change. While it is flipped, S.dv_flip = { step, win,
+-- shadow }. The flip ends before anything else changes the step (dv.flip_end): the window shows the
+-- new buffer again, without animation, unless the action shows a buffer there itself (a jump).
+
+--- True when the flip is shown: its window still shows the old buffer (not another one of the user).
+function dv.flip_live()
+  local f = S.dv_flip
+  return f ~= nil and valid_win(f.win) and valid_buf(f.shadow.buf) and api.nvim_win_get_buf(f.win) == f.shadow.buf
+end
+
+--- True for the window of a flip that is shown.
+function dv.flip_win(win)
+  return dv.flip_live() and S.dv_flip.win == win
+end
+
+--- True when `step` is flipped and shown.
+function dv.flipped(step)
+  return dv.flip_live() and S.dv_flip.step == step
+end
+
+--- The shadow of the diff `step` (layout `L`) on the old buffer `buf`: a step on the old range
+--- (with no old lines, the line where the new lines go) that takes the other fields from `step`. Its
+--- parts keep their letters: an old part is a part of its old lines, a new part on unchanged lines is
+--- on the old lines that they map to, and a new part on changed lines is left out (`gone`: no tag).
+function dv.shadow(step, L, buf)
+  local n = api.nvim_buf_line_count(buf)
+  local a1 = math.max(1, math.min(L.info.o1, n))
+  local a2 = math.max(a1, math.min(L.info.o2, n))
+  local parts = {}
+  for i, p in ipairs(step.parts or {}) do
+    local q = { gone = true, spec = p.spec }
+    if p.old then
+      q = { o1 = p.a1 - a1, o2 = p.a2 - a1, text = p.text, spec = p.spec }
+    else
+      local p1, p2 = part.lines(step, p)
+      local changed = false
+      for b = p1, p2 do
+        changed = changed or L.sign[b] ~= nil
+      end
+      if not changed then
+        q = { o1 = dv.map(L.hunks, p1) - a1, o2 = dv.map(L.hunks, p2) - a1, text = p.text, spec = p.spec }
+      end
+    end
+    parts[i] = q
+  end
+  return setmetatable({ buf = buf, l1 = a1, l2 = a2, parts = parts, diff = false, shadow_of = step }, { __index = step })
+end
+
+--- Delete the marks of the shadow `shadow`.
+function dv.flip_unmark(shadow)
+  for _, id in ipairs(shadow.extmark_ids or {}) do
+    pcall(api.nvim_buf_del_extmark, shadow.buf, S.ns_steps, id)
+  end
+  shadow.extmark_ids = {}
+end
+
+--- True when the range of step `s` is in the view of `win`: its first line, and its last line unless
+--- the range is higher than the window.
+function dv.flip_shown(s, win)
+  local v = api.nvim_win_call(win, vim.fn.winsaveview)
+  local height = api.nvim_win_get_height(win)
+  if s.l1 < v.topline then
+    return false
+  end
+  local r = dv.view_row(win, v, s.l1)
+  if r < 0 or r >= height then
+    return false
+  end
+  local ok, h = pcall(api.nvim_win_text_height, win, { start_row = s.l1 - 1, end_row = s.l2 - 1 })
+  local rows = ok and (h.all - h.fill) or (s.l2 - s.l1 + 1)
+  return r + rows <= height or rows >= height
+end
+
+--- Swap the tour window `win` between the new side of the diff `step` and its old side (`shadow`).
+--- `to_old`: the old buffer, with the closed folds of the new one mapped to it, and the shadow drawn;
+--- else the new buffer again (Vim gives the window its folds and options for it back), and the shadow
+--- goes. No autocmds (anim.show): no BufWinEnter draw, no apply_folds, no follow. The view is mapped
+--- through the hunks: when the first line of the step is in the view, the top of its block (the note)
+--- stays on its row, else the top line is mapped (the topfill rule of dv.sync). The tour window is the
+--- user's (no 'smoothscroll'), so the view is as near as it can be. A range that is not in the view
+--- then is scrolled to.
+function dv.flip_swap(win, step, shadow, to_old)
+  local hunks = step.diff and dv.buf_hunks(step.buf, step.diff) or {}
+  local src, dst = step, shadow
+  if not to_old then
+    src, dst = shadow, step
+  end
+  local v = api.nvim_win_call(win, vim.fn.winsaveview)
+  local n_src, n = api.nvim_buf_line_count(src.buf), api.nvim_buf_line_count(dst.buf)
+  local row, fill_src
+  if src.l1 >= v.topline and src.l1 <= n_src then
+    row = dv.view_row(win, v, src.l1)
+    fill_src = select(2, rows_of(win, src.l1 - 1))
+  end
+  local fill_top = select(2, rows_of(win, v.topline - 1))
+  local closed = to_old and dv.closed_folds(win)
+  local bar = api.nvim_get_option_value("winbar", { scope = "local", win = win }) == WINBAR
+  local function map(l)
+    return math.max(1, math.min(dv.map(hunks, l, not to_old), n))
+  end
+  local top, lnum = map(v.topline), map(v.lnum)
+  anim.show(win, dst.buf, { topline = top, topfill = 0, lnum = lnum, col = v.col, leftcol = v.leftcol })
+  if bar then
+    set_winbar(win) -- the first time in this window, the old buffer has the global value
+  end
+  if to_old then
+    dv.make_folds(win, closed, hunks, n_src)
+    render_step(shadow, win)
+  else
+    -- An unfocus while it was flipped left the fold options of the buffer to restore when it comes
+    -- back (BufWinEnter, which anim.show does not fire).
+    local pending = S.pending_folds[win]
+    local sv = pending and pending[dst.buf]
+    if sv and not S.focus[dst.buf] then
+      pending[dst.buf] = nil
+      api.nvim_win_call(win, function()
+        vim.cmd("normal! zE")
+      end)
+      set_fold_opts(win, sv)
+    end
+    dv.flip_unmark(shadow)
+    render_step(step, win)
+  end
+  local want
+  if row and row >= 0 and row < api.nvim_win_get_height(win) then
+    local fill = select(2, rows_of(win, dst.l1 - 1))
+    want = dv.place(win, dst.l1, math.max(0, row - fill_src + fill), false)
+  else
+    local fill = select(2, rows_of(win, top - 1))
+    want = { topline = top, topfill = math.max(0, fill - (fill_top - v.topfill)) }
+  end
+  want.leftcol, want.col = v.leftcol, v.col
+  want.lnum = dv.in_view(win, lnum, want.topline)
+  api.nvim_win_call(win, function()
+    vim.fn.winrestview(want)
+  end)
+  if not dv.flip_shown(dst, win) then
+    scroll_to(dst, win)
+  end
+end
+
+--- End the flip: the state and the marks of the shadow go, and its window shows the new buffer again
+--- (without animation), unless it is `keep_win` (the caller shows a buffer there itself: a jump) or
+--- it shows another buffer now (the user's choice).
+function dv.flip_end(keep_win)
+  local f = S.dv_flip
+  if not f then
+    return
+  end
+  S.dv_flip = nil
+  local live = valid_win(f.win) and valid_buf(f.shadow.buf) and api.nvim_win_get_buf(f.win) == f.shadow.buf
+  if live and f.win ~= keep_win and valid_buf(f.step.buf) and api.nvim_buf_is_loaded(f.step.buf) then
+    pcall(dv.flip_swap, f.win, f.step, f.shadow, false)
+  end
+  dv.flip_unmark(f.shadow)
+end
+
+--- Draw the shadow again (after its marks were cleared, or for a new width), when the flip is shown;
+--- with `buf`, only when it is the old buffer.
+function dv.flip_redraw(buf)
+  local f = S.dv_flip
+  if f and (buf == nil or buf == f.shadow.buf) and dv.flip_live() and S.tour.steps[S.tour.current] == f.step then
+    render_step(f.shadow, f.win)
+  end
+end
+
+---------------------------------------------------------------------------
 -- Keymaps / tour lifecycle
 ---------------------------------------------------------------------------
 
@@ -5824,6 +6052,9 @@ local function key_actions()
     end,
     diff_view = function()
       run("diff_view")
+    end,
+    flip = function()
+      run("flip")
     end,
     animate = function()
       run("animate")
@@ -6075,6 +6306,7 @@ end
 --- Remove everything nvtour created. keep_panel keeps the panel window open.
 local function reset(keep_panel)
   anim.finish_all()
+  dv.flip_end() -- before the nvtour:// buffers go: the window shows the new code again
   sheet_cancel()
   follow.cancel_all()
   peek.close()
@@ -6195,6 +6427,9 @@ end
 --- updates the quickfix list and the panel (the caller of a jump does that after it, when the step is
 --- in the tour).
 local function make_current(step, win, opts)
+  if S.dv_flip and S.dv_flip.step ~= step then
+    dv.flip_end() -- follow: another step
+  end
   local old = S.tour.steps[S.tour.current]
   S.tour.current = step.n
   if old and old ~= step and valid_buf(old.buf) and api.nvim_buf_is_loaded(old.buf) then
@@ -6229,6 +6464,7 @@ local function jump(step)
   step_buf(step)
   sync_step(step)
   local win = tour_win(step.buf, true)
+  dv.flip_end(win) -- the window shows the buffer of the step below; the fade starts from the old code
   local from = anim.capture(win)
   -- The position before the jump goes into the jumplist of the window, so <C-o> goes back to it.
   pcall(api.nvim_win_call, win, function()
@@ -6286,7 +6522,8 @@ end
 --- True for a window whose cursor can follow: a file window or a diagram window (not the panel, not a
 --- window of a diff tab) that shows a buffer with a step.
 function follow.win(win)
-  if not is_normal_win(win) or win == S.panel.win or is_diff_tab(api.nvim_win_get_tabpage(win)) or vim.w[win].nvtour_diff_old then
+  if not is_normal_win(win) or win == S.panel.win or is_diff_tab(api.nvim_win_get_tabpage(win)) or vim.w[win].nvtour_diff_old
+    or dv.flip_win(win) then -- a flipped window: the steps at a ref in the old buffer must not become current
     return false
   end
   local buf = api.nvim_win_get_buf(win)
@@ -6551,8 +6788,8 @@ function peek.step_at_cursor(win)
   if win == S.panel.win then
     return S.tour.steps[S.panel.line_map[line] or 0]
   end
-  if vim.w[win].nvtour_diff_old then
-    return S.tour.steps[S.tour.current] -- the old side of the split shows the current step
+  if vim.w[win].nvtour_diff_old or dv.flip_win(win) then
+    return S.tour.steps[S.tour.current] -- the old side of the split (or of a flip) shows the current step
   end
   local buf = api.nvim_win_get_buf(win)
   sync_buf(buf)
@@ -6619,6 +6856,7 @@ local function rerender_all()
     end
   end
   refocus_all_steps() -- the steps of a file changed: so do the folds of a focus from the steps
+  dv.flip_redraw()
   dv.split_sync() -- the current step can have another view, or be another step
 end
 
@@ -6640,6 +6878,7 @@ end
 
 --- Set the view: `a.mode` is "inline", "side" or "toggle" (the default).
 H.view = function(a)
+  dv.flip_end()
   local mode = a.mode
   if mode == nil or mode == "" or mode == "toggle" then
     mode = side.on() and "inline" or "side"
@@ -6671,6 +6910,7 @@ end
 --- Set the range style of the side view (`a.style`), or take the next one of side.STYLES. The view
 --- becomes the side view: the style is only shown there.
 H.range_style = function(a)
+  dv.flip_end()
   local style = a.style
   if style == nil or style == "" then
     local cur, i = side.style_name(), 0
@@ -6703,6 +6943,7 @@ H.diff_view = function(a)
   if not (step and step.diff) then
     fail("nvtour: not a diff step", 6)
   end
+  dv.flip_end()
   if not mode then
     local next_view = { inline = "split", split = "flip", flip = "inline" }
     mode = next_view[dv.view(step, dv.info(step))]
@@ -6716,6 +6957,80 @@ H.diff_view = function(a)
   return { ok = true, view = view, view_from = from, message = "nvtour: diff view " .. view }
 end
 
+--- Swap the tour window of the current diff step between its new code and its old code (see "Diff
+--- steps: flip"), with a fade of the rows that differ. In the inline and flip views; the split view
+--- shows both sides already. Returns { ok, flipped, message }.
+H.flip = function()
+  if S.dv_flip and not dv.flip_live() then
+    dv.flip_end() -- its window shows another buffer now (the user's): only the state goes
+  end
+  local step, f = S.tour.steps[S.tour.current], S.dv_flip
+  if f and f.step ~= step then
+    dv.flip_end()
+    f = nil
+  end
+  local function no(msg)
+    return { ok = true, flipped = false, message = msg }
+  end
+  if not (step and step.diff) then
+    return no("nvtour: not a diff step")
+  end
+  if f then
+    local win, shadow = f.win, f.shadow
+    local from = anim.capture(win)
+    if from then
+      from.step = shadow -- the fade draws it on the old view, and its marks go at the end
+    end
+    S.dv_flip = nil
+    local ok, err = pcall(dv.flip_swap, win, step, shadow, false)
+    side.render()
+    redraw_winbars()
+    local function done()
+      dv.flip_unmark(shadow)
+    end
+    local started = false
+    if ok and from then
+      local fine, s = pcall(anim.fade, win, from, step, done, nil)
+      started = fine and s
+    end
+    if not started then
+      done()
+    end
+    if not ok then
+      fail("nvtour: cannot show the new code: " .. tostring(err), 5)
+    end
+    return { ok = true, flipped = false, message = "nvtour: new code" }
+  end
+  if step.diff.missing then
+    return no("nvtour: a new file has no old code")
+  end
+  local L = dv.layout(step)
+  if not (L and S.refs[step.diff.key]) then
+    return no("nvtour: the step has no lines")
+  end
+  if L.view == "split" then
+    return no("nvtour: the split view shows both sides")
+  end
+  local win = tour_win(step.buf)
+  if not (win and api.nvim_win_get_buf(win) == step.buf) then
+    return no("nvtour: the step is not in a window")
+  end
+  local from = anim.capture(win)
+  local shadow = dv.shadow(step, L, ensure_ref_buf(S.refs[step.diff.key]))
+  S.dv_flip = { step = step, win = win, shadow = shadow } -- first: the winbar and the card read it
+  local ok, err = pcall(dv.flip_swap, win, step, shadow, true)
+  if not ok then
+    dv.flip_end()
+    fail("nvtour: cannot show the old code: " .. tostring(err), 5)
+  end
+  side.render()
+  redraw_winbars()
+  if from then
+    pcall(anim.fade, win, from, shadow, function() end, nil)
+  end
+  return { ok = true, flipped = true, message = "nvtour: old code @" .. step.diff.ref }
+end
+
 --- Draw the current step again with its focused part: the code, and the links of the card.
 function part.redraw(step)
   if valid_buf(step.buf) and api.nvim_buf_is_loaded(step.buf) then
@@ -6723,6 +7038,9 @@ function part.redraw(step)
   end
   if S.dv_split and S.dv_split.step == step then
     dv.split_draw() -- its old parts
+  end
+  if dv.flipped(step) then
+    dv.flip_redraw() -- the shadow shows the parts on the old side
   end
   part.card_marks()
 end
@@ -6769,6 +7087,17 @@ end
 function part.jump(step, ks)
   part.set_focus(step, ks)
   part.redraw(step)
+  if dv.flipped(step) then
+    -- Flipped: the old line of the part, in the window of the flip (a part left out: its first line).
+    local win, shadow = S.dv_flip.win, S.dv_flip.shadow
+    local p = shadow.parts[ks[1]]
+    local p1 = p.gone and shadow.l1 or part.lines(shadow, p)
+    local line = api.nvim_buf_get_lines(shadow.buf, p1 - 1, p1, false)[1] or ""
+    local col = (not p.gone and p.text and line:find(p.text, 1, true)) or line:find("%S") or 1
+    api.nvim_set_current_win(win)
+    api.nvim_win_set_cursor(win, { p1, col - 1 })
+    return
+  end
   local win = tour_win(step.buf)
   if not (win and api.nvim_win_get_buf(win) == step.buf) then
     return
@@ -7170,6 +7499,9 @@ end
 H.edit = function(a)
   S.workspace = a.workspace or S.workspace
   local step = step_at(a.n)
+  if S.dv_flip and S.dv_flip.step == step then
+    dv.flip_end() -- the step changes: the new code first
+  end
   if a.role and not ROLES[a.role] then
     fail("unknown role: " .. tostring(a.role), 2)
   end
@@ -7291,6 +7623,9 @@ end
 H.remove = function(a)
   sync_all()
   local step = step_at(a.n)
+  if S.dv_flip and S.dv_flip.step == step then
+    dv.flip_end()
+  end
   del_anchor(step)
   table.remove(S.tour.steps, step.n)
   local chapter = chapter_at(step)
@@ -8174,6 +8509,7 @@ H.status = function()
     range_style = side.style_name(),
     card = side.shown(),
     split = S.dv_split and { win = S.dv_split.win, step = S.dv_split.step.n } or nil,
+    flipped = dv.flip_live() and S.tour.steps[S.tour.current] == S.dv_flip.step or nil,
     follow = follow.on(),
     animate = anim.on(),
     keys = installed_keys(),
@@ -9355,6 +9691,9 @@ api.nvim_create_autocmd("WinResized", {
     if side.shown() and shown[S.card.buf] then
       pcall(side.render) -- the rules of the card are as wide as its window
     end
+    if S.dv_flip and shown[S.dv_flip.shadow.buf] == S.dv_flip.win then
+      pcall(dv.flip_redraw)
+    end
     if S.dv_split then
       pcall(dv.split_sync) -- wrapped lines change the fillers
     end
@@ -9429,6 +9768,9 @@ ucmd("NvtourDiffView", function(o)
 end, { nargs = "?", complete = function()
   return { "inline", "split", "flip", "auto" }
 end })
+ucmd("NvtourFlip", function()
+  return dispatch("flip", {})
+end)
 ucmd("NvtourAnimate", function(o)
   return dispatch("animate", { mode = o.args })
 end, { nargs = "?", complete = function()

@@ -1114,7 +1114,7 @@ def format_chapter(args: argparse.Namespace, res: Mapping[str, Any]) -> str:
 
 
 def format_keys(keys: Mapping[str, str] | None) -> str:
-    order = ["next", "prev", "first", "last", "panel", "clear", "next_chapter", "prev_chapter", "peek", "view", "card", "range_style", "diff_view", "animate", "part_next", "part_prev"]
+    order = ["next", "prev", "first", "last", "panel", "clear", "next_chapter", "prev_chapter", "peek", "view", "card", "range_style", "diff_view", "flip", "animate", "part_next", "part_prev"]
     return ", ".join(f"{keys[k]} {k}" for k in order if keys and keys.get(k)) or "(none installed)"
 
 
@@ -1166,6 +1166,9 @@ def format_status(res: dict[str, Any], workspace: str) -> str:
         out.append(f"view: side ({res.get('range_style') or 'rules'}), card {'open' if res.get('card') else 'closed'}")
     if res.get("split"):
         out.append(f"split: open (win {res['split']['win']})")
+    cur = next((s for s in res.get("steps") or [] if s["n"] == res.get("current")), None)
+    if res.get("flipped") and cur and cur.get("diff"):
+        out.append(f"flip: old code @{cur['diff']['ref']}")
     out.append(f"keys: {format_keys(res.get('keys'))}")
     if res.get("id"):
         out.append(f"nvim: {res['id']} (the nvtour ID; <leader>wi copies it)")

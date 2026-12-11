@@ -1073,7 +1073,7 @@ def test_card_winbar_and_panel(dcli, nv, repo, wide):
     ok(dcli("step", "v.c:18"))
     lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
     at = lines.index(f"diff against base · {repo.base[:12]} · +0 −0 ~3")
-    assert lines[at + 1] == "view inline (auto) · <leader>wd view"
+    assert lines[at + 1] == "view inline (auto) · <leader>wd view · <leader>wf flip"
     assert lines[at - 1] == f"repo {repo.root.name}"  # after the version lines
     assert " Δ base" in nv.exec_lua("return _G.nvtour.winbar()")
     panel = nv.api.buf_get_lines(find_buf(nv, "nvtour://panel").handle, 0, -1, False)
@@ -1085,7 +1085,7 @@ def test_card_winbar_and_panel(dcli, nv, repo, wide):
     assert (len("▶ 1. • 3-9".encode()), len("▶ 1. • 3-9 Δ".encode()), "NvtourVia") in hls
     ok(dcli("step", "new.c:1-4", "--diff", "base", "--jump"))
     lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
-    assert f"diff against base · {repo.base[:12]} · new file" in lines and "view inline (auto) · <leader>wd view" in lines
+    assert f"diff against base · {repo.base[:12]} · new file" in lines and "view inline (auto) · <leader>wd view · <leader>wf flip" in lines
     ok(dcli("goto", "2"))
     assert "Δ" not in nv.exec_lua("return _G.nvtour.winbar()")
 
@@ -1572,3 +1572,289 @@ def test_old_parts_and_expect_in_the_old_window(dcli, nv, split):
     nv.exec_lua("_G.nvtour.dispatch('part', { k = 1 })")
     dims = [d for d in dv_marks(nv, old_buf(nv)) if d.get("hl_group") == "NvtourDim"]
     assert dims and 4 not in [d["row"] for d in dims if d["col"] == 0 and d["end_col"] > 8]
+
+
+# ---------------------------------------------------------------------------
+# Flip: the tour window swaps between the new code and the old code, in place
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def loaded(dcli):
+    """The runtime is loaded (the fixture `wide` after it needs it)."""
+    ok(dcli("start", "Load"))
+
+
+def omarks(nv):
+    """The marks of the steps (and of the shadow of a flip) in the old buffer of v.c."""
+    return [m[3] | {"row": m[1], "col": m[2]} for m in ns_marks(nv, "nvtour_steps", old_buf(nv))]
+
+
+def flip(nv):
+    return nv.exec_lua("return _G.nvtour.dispatch('flip', {})")
+
+
+def flipped(dcli):
+    return status(dcli).get("flipped") is True
+
+
+def text_row(nv, win, line):
+    """The screen row of the top of the virtual lines above `line` (the note of a step on it)."""
+    return screen_row(nv, win, line) - nv.api.win_text_height(win, {"start_row": line - 1, "end_row": line - 1})["fill"]
+
+
+def test_flip_and_flip_back(dcli, nv, gutter):
+    ok(dcli("start", "Flip"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base", "--note", "Sum.", "--expect", "int"))
+    tour, new = nv.current.window.handle, find_buf(nv, "/v.c").handle
+    before, view, top = drawn(nv), view_of(nv, tour), text_row(nv, tour, 3)
+    res = flip(nv)
+    assert res["ok"] and res["flipped"] and res["message"] == "nvtour: old code @base"
+    assert win_buf(nv, tour) == old_buf(nv) and flipped(dcli)
+    assert "flip: old code @base" in ok(dcli("status"))
+    m = omarks(nv)
+    # the range o1-o2 (3-9): its numbers, and "-" before the bar on the old lines of the block
+    assert sorted(d["row"] for d in m if d.get("number_hl_group") == "NvtourNumberInfo") == list(range(2, 9))
+    sg = {d["row"]: (d["sign_text"], d["sign_hl_group"]) for d in m if d.get("sign_text")}
+    assert sg == {r: ("-▎", "NvtourDiffSignDelete") if r in (4, 5, 6) else (" ▎", "NvtourSignInfo") for r in range(2, 9)}
+    # the delete tint (a highlight of the whole line, below the words) and the changed words s, d, p
+    tinted = [d for d in m if d.get("hl_group") == "NvtourDiffDelete"]
+    assert sorted(d["row"] for d in tinted) == [4, 5, 6] and not any(d.get("line_hl_group") for d in m)
+    assert all(d["hl_eol"] and d["end_row"] == d["row"] + 1 and d["priority"] < 130 for d in tinted)
+    assert sorted((d["row"], d["col"], d["end_col"]) for d in m if d.get("hl_group") == "NvtourDiffDeleteText") == \
+        [(4, 8, 9), (5, 8, 9), (6, 8, 9)]
+    # the note above o1 and the marker, as on the step; --expect on the old lines
+    vl = {d["row"]: d["virt_lines"] for d in m if d.get("virt_lines_above")}
+    assert list(vl) == [2] and any("Sum." in vtext(line) for line in vl[2]) and old_rows(vl[2]) == []
+    assert [vtext(d["virt_text"]) for d in m if d.get("virt_text_pos") == "eol"] == ["  ← 1"]
+    assert sorted({d["row"] for d in m if d.get("hl_group") == "NvtourMarkInfo"}) == [2, 4, 5, 6]
+    # the note stays on its row; the marks of the step stay in the new buffer
+    assert text_row(nv, tour, 3) == top and drawn(nv) == before
+    # the winbar of the window, and the old code is the old buffer: nothing in it changed
+    assert nv.exec_lua("return _G.nvtour.winbar()").count(" Δ base (old)") == 1
+    assert nv.api.buf_get_lines(old_buf(nv), 4, 5, False) == ["    int s = a + b;"]
+    # back: the new buffer, the view of before, the shadow is gone
+    res = flip(nv)
+    assert res["ok"] and not res["flipped"] and res["message"] == "nvtour: new code"
+    assert win_buf(nv, tour) == new and omarks(nv) == [] and drawn(nv) == before and not flipped(dcli)
+    assert {k: view_of(nv, tour)[k] for k in ("topline", "topfill")} == {k: view[k] for k in ("topline", "topfill")}
+    assert "(old)" not in nv.exec_lua("return _G.nvtour.winbar()")
+
+
+def test_flip_in_the_side_view(dcli, nv, gutter, loaded, wide):
+    ok(dcli("start", "Flip side"))
+    ok(dcli("step", "v.c:10-11", "--diff", "base", "--note", "Gone."))
+    ok(dcli("step", "v.c:18"))
+    ok(dcli("goto", "1"))
+    tour = nv.current.window.handle
+    lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
+    assert "view inline (auto) · <leader>wd view · <leader>wf flip" in lines
+    assert flip(nv)["flipped"]
+    m = omarks(nv)
+    # the rules of the range style around the old range 10-16 (the deleted lines 11-15 in it)
+    vl = {(d["row"], bool(d.get("virt_lines_above"))): [vtext(line).strip() for line in d["virt_lines"]] for d in m if d.get("virt_lines")}
+    assert "── 1 • Gone. ─" in vl[(9, True)][0] and set(vl[(15, False)][0]) == {"─"}
+    assert sorted(d["row"] for d in m if d.get("hl_group") == "NvtourDiffDelete") == list(range(10, 15))
+    assert {d["row"]: d["sign_text"] for d in m if d.get("sign_text")} == {r: "- " for r in range(10, 15)}
+    lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
+    assert "old code @base · <leader>wf new code" in lines
+    assert flip(nv)["message"] == "nvtour: new code" and win_buf(nv, tour) == find_buf(nv, "/v.c").handle
+    lines = nv.exec_lua("return vim.api.nvim_buf_get_lines(_G.nvtour.state.card.buf, 0, -1, false)")
+    assert not any(line.startswith("old code") for line in lines)
+
+
+def test_the_flip_ends_before_the_step_changes(dcli, nv, gutter):
+    ok(dcli("start", "Flip ends"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base", "--note", "Sum."))
+    ok(dcli("step", "v.c:18-26", "--diff", "base", "--diff-view", "flip"))
+    ok(dcli("goto", "1"))
+    tour, new = nv.current.window.handle, find_buf(nv, "/v.c").handle
+
+    def ended(buf=new):
+        assert not flipped(dcli) and win_buf(nv, tour) == buf
+        assert not any(d.get("hl_group") == "NvtourDiffDelete" or d.get("virt_lines") for d in omarks(nv))
+
+    # ]w: the next step, in the new buffer
+    assert flip(nv)["flipped"]
+    nv.input("]w")
+    time.sleep(0.2)
+    assert status(dcli)["current"] == 2
+    ended()
+    # the next step is in the flip view, and flips too: the key goes back to the new code
+    nv.command("NvtourFlip")
+    assert flipped(dcli) and win_buf(nv, tour) == old_buf(nv)
+    tags = [vtext(d["virt_text"]) for d in omarks(nv) if d.get("virt_text_pos") == "eol"]
+    assert tags == ["  ← 2"]
+    # goto of the same step shows the new code again
+    ok(dcli("goto", "2"))
+    ended()
+    # a step added while flipped: the shadow is drawn again
+    ok(dcli("goto", "1"))
+    flip(nv)
+    ok(dcli("step", "a.c:1-3"))
+    assert flipped(dcli) and any(d.get("hl_group") == "NvtourDiffDelete" for d in omarks(nv))
+    # edit, :NvtourView, :NvtourDiffView, :NvtourRangeStyle, remove, clear
+    ok(dcli("edit", "1", "--note", "The sum."))
+    ended()
+    for cmd in ("NvtourView side", "NvtourView inline", "NvtourDiffView flip", "NvtourRangeStyle rules"):
+        flip(nv)
+        assert flipped(dcli)
+        nv.command(cmd)
+        ended()
+    nv.exec_lua("_G.nvtour.state.view = nil; _G.nvtour.state.range_style = nil")
+    ok(dcli("goto", "1"))
+    flip(nv)
+    ok(dcli("edit", "2", "--note", "Another step."))  # not the flipped step: it stays
+    assert flipped(dcli)
+    ok(dcli("remove", "1"))
+    ended()
+    ok(dcli("goto", "1"))
+    flip(nv)
+    ok(dcli("clear"))
+    assert win_buf(nv, tour) == new and nv.exec_lua("return _G.nvtour.state.dv_flip") is None
+
+
+def test_an_edit_of_the_step_ends_the_flip(dcli, nv, gutter):
+    ok(dcli("start", "Flip edit"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base"))
+    tour, new = nv.current.window.handle, find_buf(nv, "/v.c").handle
+    flip(nv)
+    nv.api.buf_set_lines(new, 0, 1, False, ["#include <stdlib.h>"])  # not in the range: the diff changes
+    time.sleep(0.45)
+    assert not flipped(dcli) and win_buf(nv, tour) == new and omarks(nv) == []
+    # the user puts another buffer in the window: the next action only clears the state
+    flip(nv)
+    nv.command("enew")
+    other = nv.current.buffer.handle
+    assert not flipped(dcli)
+    ok(dcli("goto", "1"))
+    assert nv.exec_lua("return _G.nvtour.state.dv_flip") is None and omarks(nv) == []
+    nv.command(f"bwipeout! {other}")
+
+
+def test_the_folds_on_both_sides_of_a_flip(dcli, nv, gutter):
+    ok(dcli("start", "Flip folds"))
+    ok(dcli("step", "v.c:18-26", "--diff", "base", "--diff-view", "inline"))
+    tour = nv.current.window.handle
+    ok(dcli("focus", "--steps"))
+
+    def closed():
+        return nv.exec_lua("""
+            return vim.api.nvim_win_call(..., function()
+              local out, l = {}, 1
+              while l <= vim.fn.line('$') do
+                local e = vim.fn.foldclosedend(l)
+                if e ~= -1 then table.insert(out, { l, e }); l = e + 1 else l = l + 1 end
+              end
+              return out
+            end)""", tour)
+
+    def opts():
+        return {o: nv.api.get_option_value(o, {"win": tour}) for o in ("foldmethod", "foldenable", "foldlevel", "foldminlines")}
+
+    assert closed() == [[1, 15]]
+    saved = opts()
+    flip(nv)
+    assert win_buf(nv, tour) == old_buf(nv) and closed() == [[1, 18]]  # new 16 is old 19
+    flip(nv)
+    assert closed() == [[1, 15]] and opts() == saved  # Vim gives the window the folds of the buffer back
+    flip(nv)
+    ok(dcli("unfocus"))  # while flipped: the folds of the new buffer go when it is shown again
+    flip(nv)
+    assert closed() == []
+
+
+def test_follow_and_peek_in_a_flipped_window(dcli, nv, gutter):
+    ok(dcli("start", "Flip follow"))
+    ok(dcli("step", "v.c:18-26", "--diff", "base", "--diff-view", "inline", "--label", "rewrite"))
+    ok(dcli("step", "v.c:21-28", "--ref", "base", "--label", "the old one"))  # on the old buffer
+    ok(dcli("goto", "1"))
+    tour = nv.current.window.handle
+    flip(nv)
+    assert win_buf(nv, tour) == old_buf(nv)
+    nv.exec_lua("vim.g.nvtour_follow_cursor = true")
+    try:
+        nv.api.win_set_cursor(tour, [22, 0])  # in the range of step 2
+        nv.input("")
+        time.sleep(0.4)
+        assert status(dcli)["current"] == 1 and flipped(dcli)
+        assert nv.exec_lua("return _G.nvtour.dispatch('peek', {})")["n"] == 1
+        nv.exec_lua("_G.nvtour.dispatch('peek', {})")  # closes it
+        # follow in the new code in another window: the flip ends there, the window shows the new code
+        nv.command("split")
+        nv.command("buffer " + str(find_buf(nv, "/v.c").handle))
+        other = nv.current.window.handle
+        nv.api.win_set_cursor(other, [3, 0])
+        ok(dcli("step", "v.c:3-5"))
+        nv.api.win_set_cursor(other, [4, 0])
+        nv.input("")
+        time.sleep(0.4)
+        assert status(dcli)["current"] == 3 and not flipped(dcli) and win_buf(nv, tour) == find_buf(nv, "/v.c").handle
+    finally:
+        nv.exec_lua("vim.g.nvtour_follow_cursor = nil")
+        nv.command("only")
+
+
+def test_parts_on_the_old_side_of_a_flip(dcli, nv, gutter, loaded, wide):
+    ok(dcli("start", "Flip parts"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base", "--note", "Lead.\n[old](a), [same](b) and [new](c).",
+            "--part", "old:/int s =/", "--part-text", "int s", "--part", "/return 0;/", "--part", "/int sum =/",
+            "--part-text", "sum"))
+    tour = nv.current.window.handle
+    flip(nv)
+
+    def eol():
+        return {d["row"]: vtext(d["virt_text"]) for d in omarks(nv) if d.get("virt_text_pos") == "eol"}
+
+    # the old part on its old line 5, the new part on an unchanged line on its old line (8); the part
+    # on a changed line (5) is left out: no tag, no text
+    assert eol() == {4: "  (a)", 7: "  (b)"}
+    texts = sorted((d["row"], d["col"], d["end_col"]) for d in omarks(nv) if d.get("hl_group") == "NvtourPartText")
+    assert texts == [(4, 4, 9)]
+    # ]r: the focus of part a on the shadow (S.part_focus is of the step); the rest of the old range is dim
+    nv.exec_lua("_G.nvtour.dispatch('part', { dir = 1 })")
+    assert nv.exec_lua("local f = _G.nvtour.state.part_focus; return f.step == _G.nvtour.state.tour.steps[1]")
+    dims = sorted((d["row"], d["col"]) for d in omarks(nv) if d.get("hl_group") == "NvtourDim")
+    assert (4, 0) in dims and (4, 9) in dims and (5, 0) in dims  # line 5 is bright on "int s" only
+    on = [c for d in omarks(nv) if d.get("virt_text_pos") == "eol" and d["row"] == 4 for c in d["virt_text"]]
+    assert ["a", "NvtourPartRefOn"] in on
+    # a focus of the left-out part c: nothing on the old side is dim
+    nv.exec_lua("_G.nvtour.dispatch('part', { k = 3 })")
+    assert not any(d.get("hl_group") == "NvtourDim" for d in omarks(nv))
+    # a link of the card goes to the old line of its part, in the flipped window
+    card, lines = nv.exec_lua("local c = _G.nvtour.state.card; return { c.win, vim.api.nvim_buf_get_lines(c.buf, 0, -1, false) }")
+    link = lines.index("[old](a), [same](b) and [new](c).") + 1
+    for col, cursor in ((1, (5, 4)), (13, (8, 4)), (26, (3, 0))):  # c: the first line of the range
+        nv.api.set_current_win(card)
+        nv.api.win_set_cursor(card, [link, col])
+        nv.feedkeys(nv.replace_termcodes("<LeftRelease>", True, False, True), "x", False)
+        assert nv.current.window.handle == tour and nv.current.window.cursor == cursor, col
+        assert win_buf(nv, tour) == old_buf(nv)
+
+
+def test_the_messages_of_the_flip(dcli, nv, gutter, notes):
+    ok(dcli("start", "Flip messages"))
+    assert flip(nv) == flip(nv) | {"ok": True, "flipped": False, "message": "nvtour: not a diff step"}  # no step
+    ok(dcli("step", "v.c:18"))
+    nv.input("\\wf")
+    time.sleep(0.1)
+    assert notes()[-1] == "nvtour: not a diff step"
+    ok(dcli("step", "new.c:1-4", "--diff", "base", "--jump"))
+    assert flip(nv)["message"] == "nvtour: a new file has no old code"
+    ok(dcli("step", "v.c:18-26", "--diff", "base", "--diff-view", "split", "--jump"))
+    try:
+        res = flip(nv)
+        assert res["ok"] and not res["flipped"] and res["message"] == "nvtour: the split view shows both sides"
+    finally:
+        ok(dcli("clear"))
+        nv.command("only")
+    ok(dcli("start", "Flip key"))
+    ok(dcli("step", "v.c:3-9", "--diff", "base"))
+    nv.input("\\wf")
+    time.sleep(0.1)
+    assert notes()[-1] == "nvtour: old code @base" and flipped(dcli)
+    assert nv.exec_lua("return _G.nvtour.state.keys.flip") == "<leader>wf" and "<leader>wf flip" in ok(dcli("status"))
+    nv.input("\\wf")
+    time.sleep(0.1)
+    assert notes()[-1] == "nvtour: new code" and not flipped(dcli)
+    assert nv.call("exists", ":NvtourFlip") == 2
