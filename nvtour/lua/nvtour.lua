@@ -3430,7 +3430,8 @@ end
 
 --- The name of the range style: from the cycle key, else vim.g.nvtour_range_style, else "rules".
 function side.style_name()
-  for _, name in ipairs({ S.range_style, vim.g.nvtour_range_style }) do
+  -- `or false`: ipairs stops at a nil, and S.range_style is nil until the cycle key sets it.
+  for _, name in ipairs({ S.range_style or false, vim.g.nvtour_range_style or false }) do
     if not side.bad_style(name) then
       return name
     end

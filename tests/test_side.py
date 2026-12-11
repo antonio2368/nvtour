@@ -158,6 +158,17 @@ def test_range_styles(cli, nv, side):
     assert nv.exec_lua("return _G.nvtour.dispatch('status', {}).range_style") == "rules"
 
 
+def test_the_global_range_style_alone(cli, nv, side):
+    nv.exec_lua("if _G.nvtour then _G.nvtour.state.range_style = nil end")  # no key: only the global
+    nv.command("let g:nvtour_range_style = 'bracket'")
+    nv.command("let g:nvtour_view = 'side'")
+    tour(cli)
+    assert nv.exec_lua("return _G.nvtour.dispatch('status', {}).range_style") == "bracket"
+    signs = sorted((d["row"], d["sign_text"]) for d in details(nv, "a.txt") if d.get("sign_text"))
+    assert signs == [(4, " ┌"), (5, " │"), (6, " └")]
+    assert not any(d.get("virt_lines") for d in details(nv, "a.txt"))  # no rules
+
+
 def test_keys_cycle_the_style_and_toggle_the_view(cli, nv, side):
     tour(cli)
     nv.input("\\wv")
