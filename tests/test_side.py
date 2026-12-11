@@ -108,7 +108,7 @@ def test_card_follows_the_current_step_and_git(cli, nv, side, sandbox):
     assert "new twelve" in virt_text(below["virt_lines"][:1]) and "──" in virt_text(below["virt_lines"][1:])
     assert "suggested" not in virt_text(below["virt_lines"])
     assert "suggested change · +1 −3 ~0" in lines
-    assert any(d.get("hl_group") == "NvtourStrike" for d in marks)  # the replaced lines stay in the code
+    assert any(d.get("hl_group") == "NvtourDiffDelete" for d in marks)  # the replaced lines stay in the code
     ok(cli("next"))
     _, lines = card(nv)
     assert "b.txt:10-12" in lines and lines[lines.index("Next  ]w") + 1] == "last step"

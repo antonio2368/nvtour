@@ -3382,8 +3382,12 @@ render_step = function(step, win)
   if L then
     top, tail = dv.draw(step, L, win, add, not sided) -- the virtual lines above l1, and below l2
   end
-  -- The lines that the suggestion deletes or changes are struck through (from the first non-blank character).
+  -- The lines that the suggestion deletes or changes are struck through (from the first non-blank
+  -- character), only when the tint is off: on the delete tint a strike makes the code hard to read.
   local function strike()
+    if dv.bg() then
+      return
+    end
     for l = step.l1, step.l2 do
       local line = api.nvim_buf_get_lines(buf, l - 1, l, false)[1] or ""
       local first = line:find("%S")

@@ -1593,10 +1593,8 @@ def test_suggest_shows_the_proposed_code(cli, nv):
         ["        new five", ["NvtourDiffAdd", "NvtourSuggest"]], ["        new six", ["NvtourDiffAdd", "NvtourSuggest"]]]
     assert all(line[-1][1] == "NvtourDiffAdd" and line[-1][0].strip() == "" for line in rows)  # the padding
     assert all(sum(nv.call("strdisplaywidth", t) for t, _ in line) == width for line in rows)
-    # Both real lines are replaced: struck through (from the first non-blank character), the delete tint, "-".
-    strike = sorted((m[1], m[2], m[3]["end_col"]) for m in step_marks(nv, "a.txt")
-                    if m[3].get("hl_group") == "NvtourStrike")
-    assert strike == [(4, 0, 11), (5, 0, 11)]
+    # Both real lines are replaced: the delete tint and "-" (no strike on the tint: it is hard to read).
+    assert not [m for m in step_marks(nv, "a.txt") if m[3].get("hl_group") == "NvtourStrike"]
     assert sorted(m[1] for m in step_marks(nv, "a.txt") if m[3].get("hl_group") == "NvtourDiffDelete") == [4, 5]
     assert [m[3]["sign_text"] for m in step_marks(nv, "a.txt") if m[3].get("sign_hl_group") == "NvtourDiffSignDelete"] == ["-▎"] * 2
     data = json.loads(ok(cli("--json", "status")))

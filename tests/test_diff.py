@@ -782,7 +782,7 @@ def wide(nv):
     """The side view (the card needs room); the inline view and 80 columns again at the end."""
     nv.command("set columns=200")
     nv.command("let g:nvtour_view = 'side'")
-    nv.exec_lua("_G.nvtour.state.view = nil")
+    nv.exec_lua("if _G.nvtour then _G.nvtour.state.view = nil end")  # the runtime is not loaded before the first test
     yield
     nv.command("let g:nvtour_view = 'inline'")
     nv.exec_lua("_G.nvtour.state.view = nil; _G.nvtour.dispatch('clear', {})")
@@ -1916,9 +1916,18 @@ def strikes(nv):
 def test_a_suggestion_is_drawn_between_the_real_lines(dcli, nv, gutter):
     ok(dcli("start", "Suggest"))
     sg_step(dcli, "v.c:5-7", SUG, "--note", "Sum.")
-    # the real lines that change or go: struck from the first non-blank character, the delete tint, "-"
-    # before the bar, the changed word of the pair; line 7 stays as any line of the range
-    assert strikes(nv) == [(4, 4, 20), (5, 4, 21)] and all(d["priority"] == 140 for d in dmarks(nv) if d.get("hl_group") == "NvtourStrike")
+    # the real lines that change or go: the delete tint, "-" before the bar, the changed word of the
+    # pair (no strike: on the tint it makes the code hard to read); line 7 stays as any line of the range
+    assert strikes(nv) == []
+    # without the tint the strike marks them (from the first non-blank character)
+    nv.command("let g:nvtour_diff_bg = v:false")
+    try:
+        nv.exec_lua("_G.nvtour.dispatch('view', { mode = 'inline' })")
+        assert strikes(nv) == [(4, 4, 20), (5, 4, 21)] and all(d["priority"] == 140 for d in dmarks(nv) if d.get("hl_group") == "NvtourStrike")
+        assert real_tints(nv) == []
+    finally:
+        nv.command("unlet g:nvtour_diff_bg")
+        nv.exec_lua("_G.nvtour.dispatch('view', { mode = 'inline' })")
     assert real_tints(nv) == [4, 5] and tints(nv) == []  # no add tint on the real lines
     assert signs(nv) == {4: ("-▎", "NvtourDiffSignDelete"), 5: ("-▎", "NvtourDiffSignDelete"), 6: (" ▎", "NvtourSignInfo")}
     assert spans(nv, "NvtourDiffDeleteText") == [(4, 16, 17)] and spans(nv, "NvtourDiffAddText") == []  # the "+"
@@ -1961,10 +1970,10 @@ def test_a_suggestion_at_the_top_in_the_middle_and_a_deletion(dcli, nv, gutter):
     vl = above(nv)
     assert sorted(vl) == [6] and new_rows(vl[6]) == ["+▎        int mid = 0;"] and below(nv) == {}
     assert nv.exec_lua("return _G.nvtour.state.tour.steps[1].below") == 0
-    # a deletion at the end of the range: the old lines are struck, there are no virtual lines
+    # a deletion at the end of the range: the old lines have the delete tint, there are no virtual lines
     ok(dcli("remove", "1"))
     sg_step(dcli, "v.c:5-7", [V_LINES[4]])
-    assert strikes(nv) == [(5, 4, 21), (6, 4, 21)] and real_tints(nv) == [5, 6] and above(nv) == {} and below(nv) == {}
+    assert strikes(nv) == [] and real_tints(nv) == [5, 6] and above(nv) == {} and below(nv) == {}
     assert signs(nv)[5] == ("-▎", "NvtourDiffSignDelete") and signs(nv)[4] == (" ▎", "NvtourSignInfo")
     assert status(dcli)["steps"][0]["suggested"] == {"added": 0, "deleted": 2, "changed": 0, "view": "inline", "view_from": "auto"}
     # the same code: nothing but the bar
@@ -2106,7 +2115,7 @@ def test_the_split_view_of_a_suggestion(dcli, nv, split):
     assert not nv.api.get_option_value("modified", {"buf": real}) and lines == V_LINES
     # the tour window: the marks of the old side and the note, no virtual lines of new code
     assert all(new_rows(vl) == [] for vl in above(nv).values()) and below(nv) == {}
-    assert real_tints(nv) == [4, 5] and strikes(nv) == [(4, 4, 20), (5, 4, 21)]
+    assert real_tints(nv) == [4, 5] and strikes(nv) == []
     assert {r: s for r, s in signs(nv).items() if s[0] != " ▎"} == {4: ("-▎", "NvtourDiffSignDelete"), 5: ("-▎", "NvtourDiffSignDelete")}
     # the proposed window: the add tint, the words and "~" or "+" (as a sign of their own) on the new lines 5, 7, 8
     marks = dv_marks(nv, sg_buf(nv))
@@ -2199,7 +2208,7 @@ def test_an_edit_of_the_buffer_of_a_suggestion(dcli, nv, split):
     nv.api.buf_set_text(real, 4, 16, 4, 17, ["*"])
     time.sleep(0.45)
     assert status(dcli)["steps"][0]["suggested"] == {"added": 2, "deleted": 1, "changed": 0, "view": "split", "view_from": "key"}
-    assert real_tints(nv) == [5] and added() == [6, 7] and strikes(nv) == [(5, 4, 21)]
+    assert real_tints(nv) == [5] and added() == [6, 7] and strikes(nv) == []
     # a line out of the range: the proposed file follows it, and so does the step when it moves
     nv.api.buf_set_lines(real, 0, 0, False, ["/* top */"])
     time.sleep(0.45)
