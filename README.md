@@ -773,8 +773,8 @@ note = "[The old check](a) did not look at the expiry. [The new one](b) does."
   | view | what it shows |
   |---|---|
   | `inline` | the old lines as virtual lines above the new lines (the default for small changes) |
-  | `split` | for a block that is rewritten, an aligned window with the old code. Not there yet: it is drawn as `inline` |
-  | `flip` | only the marks on the new lines, no old lines |
+  | `split` | for a block that is rewritten, a window on the left with the old code, aligned with the new code |
+  | `flip` | only the marks on the new lines, no old lines (`<leader>wf` shows the old code, see below) |
 
   The choice is `inline`, unless the step shows 8 or more old lines and most of its lines changed, or a block
   of 5 lines or more on each side has less than half of its lines paired: then it is `split`. The author can
@@ -783,6 +783,16 @@ note = "[The old check](a) did not look at the expiry. [The new one](b) does."
   the view of the current step: `inline`, `split`, `flip` and again, and `auto` goes back to the first choice.
   A new file has the `inline` view only. `nvtour status` shows the view and where it comes from:
   `view split (auto)`, `(step)`, `(option)` or `(key)`.
+- **The split window.** In the `split` view the old code is in a window on the left of the tour window, with the
+  focus in the tour window. The old lines have a tint, `-` signs and marked words, between two rules
+  (`── old @GITREF · 12-19 ───`). Filler lines (`╱`) make each old line stand on the same row as its new line,
+  also with wrapped lines. The two windows scroll together, and their folds are the same (`focus`). Close the
+  old window with `:q` to get the `inline` view of that step. A new file has no split window.
+- **Flip.** `<leader>wf` (or `:NvtourFlip`) swaps the tour window of the current diff step to the old code, in
+  place, and back. The old code has the same note, rules and marks, on the old lines. The view stays where it
+  was, and it fades if the [animation](#animation) is on. The winbar shows `Δ GITREF (old)`. Any other action
+  (next step, `edit`, a view key) goes back to the new code first. The `split` view and a new file have no flip:
+  the key says why.
 - **Parts and `--expect`.** A part with the prefix `old:` is in the old lines of the step
   (`--part 'old:/entries.end()/'`, `parts = ["old:/x/"]`). The letters count over both sides, in the order of
   the list. `--expect TEXT` can be in the new range or in the old lines, and it is marked where it is found.
@@ -941,6 +951,7 @@ is skipped. The tour keys are set when a tour starts and removed by `clear`. The
 | `<leader>ws` | hide / show the step card of the side view (turns the side view on) |
 | `<leader>wr` | next range style of the side view (turns the side view on) |
 | `<leader>wd` | next view of the current [diff step](#changes-as-a-step---diff): `inline`, `split`, `flip` |
+| `<leader>wf` | flip the tour window of the current [diff step](#changes-as-a-step---diff) to its old code and back |
 | `<leader>wa` | turn the [animation](#animation) of jumps on or off |
 | `]r` / `[r` | focus the next / previous [part](#parts) of the current step (after the last one: no focus) |
 | `<leader>wm` / `<leader>wM` | mark the cursor line or the selection for the agent / the same, then ask for a comment (see [Marks](#marks)); normal and visual mode; always installed, also without a tour |
@@ -968,7 +979,7 @@ the card, so a drag still selects text.
 `:NvtourPrevChapter`, `:NvtourGoto N`, `:NvtourPanel`, `:NvtourClear`, `:NvtourPeek [N]` (see
 [Peek at a step](#follow-and-peek)), `:NvtourFollow` (turn [follow mode](#follow-and-peek) on or off),
 `:NvtourView [inline|side|toggle]`, `:NvtourCard`, `:NvtourRangeStyle [STYLE]` (see [Side view](#side-view)),
-`:NvtourDiffView [inline|split|flip|auto]` (see [Changes as a step](#changes-as-a-step---diff)),
+`:NvtourDiffView [inline|split|flip|auto]`, `:NvtourFlip` (see [Changes as a step](#changes-as-a-step---diff)),
 `:NvtourAnimate [on|off|toggle]` (see [Animation](#animation)), `:NvtourMarksClear` (remove all [marks](#marks)),
 `:NvtourAsk [QUESTION]`, `:NvtourAnswers [show|hide|toggle|clear]` (see [Questions to pi](#questions-to-pi)).
 
@@ -985,7 +996,7 @@ Set these in `init.lua` before the first step:
 vim.g.nvtour_keys = { next = "]w", prev = "[w", first = "[W", last = "]W", panel = "<leader>wp", clear = "<leader>wc",
                       next_chapter = "]c", prev_chapter = "[c", peek = "<leader>wk",
                       view = "<leader>wv", card = "<leader>ws", range_style = "<leader>wr", diff_view = "<leader>wd",
-                      animate = "<leader>wa", mark = "<leader>wm", mark_note = "<leader>wM" }
+                      flip = "<leader>wf", animate = "<leader>wa", mark = "<leader>wm", mark_note = "<leader>wM" }
 vim.g.nvtour_auto_panel = false               -- do not open the panel on the first step
 vim.g.nvtour_steal_focus = "unless_terminal"  -- "always" | "never"; default keeps the focus in a terminal window
 vim.g.nvtour_winbar = false                   -- do not show the tour position in the winbar of the tour window

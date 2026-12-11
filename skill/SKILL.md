@@ -177,7 +177,7 @@ Use this when the user asks about code ("this", "here", "this chunk") but gives 
   ```
 
 - `--expect TEXT` can be in the new range or in the old lines.
-- **View:** do not set `diff_view` (`--diff-view inline|split|flip`) by default. nvtour chooses from the shape of the change: `inline` for small changes and `split` for a rewritten block (`split` is drawn as `inline` for now). Set it only when the shape needs it, for example `flip` (the new lines with their marks, and no old lines) for a long rewrite whose old code does not matter. The user changes the view with `<leader>wd`.
+- **View:** do not set `diff_view` (`--diff-view inline|split|flip`) by default. nvtour chooses from the shape of the change: `inline` for small changes and `split` for a rewritten block (the old code in a window on the left, aligned with the new code). Set it only when the shape needs it, for example `flip` (the new lines with their marks, and no old lines) for a long rewrite whose old code does not matter. The user changes the view with `<leader>wd`. `<leader>wf` (the flip key) swaps the window to the old code and back; it is a key of the reader, so set `diff_view = "flip"` rarely.
 - **Warnings** (stderr; the step is added):
   - `step N: the range cuts the change at lines 40-52; use a.cpp:40-52`: the range holds only a part of a change, and nvim shows all its old lines. Make the range the lines in the warning (`nvtour edit N a.cpp:40-52`), or give the change its own steps. Leave it only when the step is about a part of a long change.
   - `step N: no change against REF in 10-20`: there is no change in the range. The base or the range is wrong. Check with `git diff REF -- FILE`, then fix the step (`nvtour edit N --diff BASE`, or a new range).

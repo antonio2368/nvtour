@@ -351,7 +351,9 @@ msgpack) and `resolved_from` instead of `l1` and `l2`.
   A diff step has the line `Δ diff @REF (sha12[, new file]): +A −D ~C, view VIEW (FROM)` below it (no stats when
   the step is lost); `--json` has `diff` (`ref`, `sha`, `missing`, `o1`, `o2`, `added`, `deleted`, `changed`,
   `view`, `view_from`) and `diff_view` (the key of the step) per step. The `diff` object is in the result of `step`,
-  `edit`, `goto` and the other step commands too.
+  `edit`, `goto` and the other step commands too. `split` (`{ win, step }`; the line `split: open (win W)`) is there
+  while the old window of a split view is open, and `flipped` (the line `flip: old code @REF`) while the current step
+  is flipped (§6, "Diff steps: the split view" and "Diff steps: flip").
   Steps follow the edits of the user (§6, "Steps follow edits"): the lines are the current ones, a
   step that moved shows `(was L1-L2)`, a step whose lines were deleted shows `(lost: reason)`, and
   `modified: a.cpp, b.cpp` lists the files whose buffer differs from disk (`modified_files` and
@@ -419,6 +421,9 @@ M.state = {
   refs = { [sha .. ":" .. file] = { buf, file, rel, ref, sha, lines } },  -- ref step buffers, and the base lines of diff steps
   dv_cache = { [bufnr] = { tick, by = { [base key] = hunks }, lines } },  -- the diffs of a buffer (§6, "Diff steps")
   dv_override = {},  -- weak keys: [step] = the diff view that the user chose with the key; cleared with the tour
+  ns_dv = nvim_create_namespace("nvtour_dv"),  -- the marks and fillers of the split view (§6, "Diff steps: the split view")
+  dv_split = nil,  -- { win, tour_win, step, buf, new_buf, side, group, expect, anchors, cursor }: the old window of the split view
+  dv_flip = nil,  -- { step, win, shadow }: the tour window shows the old code of the step (§6, "Diff steps: flip")
   ns_diagram = nvim_create_namespace("nvtour_diagram"),  -- the colours of diagram lines and links
   diagrams = { [name] = { name, file, buf, lines, header, links = { { text, file, l1, l2 } } } },  -- §10
   diagram_split = nil,  -- the last `diagram --split` (§10)
@@ -529,7 +534,9 @@ that is not the panel, shows a buffer with `buftype == ""` or an nvtour ref step
 terminal, quickfix, help or plugin window), and is not in an nvtour diff tab. Order: (1) a usable window of the current tab that
 already shows the step's buffer, (2) the current window, (3) the previous window (`wincmd p`
 target), (4) the last tour window, (5) the first usable window of the current tab, then of the other
-tabs, (6) a new split next to the first normal window of the current tab.
+tabs, (6) a new split next to the first normal window of the current tab. The old window of a split view (it has
+`w:nvtour_diff_old`, §6, "Diff steps: the split view") is never usable, and never the window that a new split is
+made next to.
 
 Entering the tour window: when the current window is a terminal, it keeps the focus; the file
 window still moves (`vim.g.nvtour_steal_focus = "unless_terminal"` default, `"always"`, `"never"`).
@@ -749,8 +756,8 @@ other step (notes, roles, `--expect`, parts, panel, quickfix, keys). Use it for 
 existing code. Use separate `--ref` steps (above) for code that moved to another file, a deleted file, or an old
 block that needs a note of its own.
 
-Not there yet: the `split` view (a window with the old code on the left) is drawn as `inline` for now,
-and the key that swaps the window to the old code comes later.
+The `split` view shows the old code in a window on the left of the tour window (see "Diff steps: the split
+view"). The flip key swaps the tour window to the old code (see "Diff steps: flip").
 
 **Model.**
 - **New side:** the buffer of the step: the working tree, or the blob of `ref` when the step has `ref` too.
@@ -902,8 +909,9 @@ new diff (in the 150 ms debounce of "Steps follow edits"). `status` and the step
   of the top rule (side view), after it, so the note always comes first, and the frame ends before the old lines
   (the band does not cover them). Without a note block or a rule above `l1` (a step with no note, or the `bracket` and
   `spotlight` styles) they are an extmark of their own. The other blocks have one extmark each on their anchor row.
-- **Views.** `dv.draw_mode(view)` is the one place that maps a view to a drawing: `flip` has the marks on the new lines
-  and no old lines, and `inline` and (for now) `split` have both.
+- **Views.** `dv.draw_mode(view)` is the one place that maps a view to a drawing: `flip` and `split` have the marks on
+  the new lines and no old lines in the tour window (the `split` view has its old lines in a window of its own), and
+  `inline` has both.
 - **Parts and expect on old lines.** The tag `  (a)` of a part that starts on a virtual line is at the end of the
   line, after the code and before the padding. Each occurrence of the `text` of an old part has `NvtourPartText`,
   each `--expect` text `NvtourMark<Role>`, and the focus dims the old text that no focused part has with
@@ -918,17 +926,211 @@ new diff (in the 150 ms debounce of "Steps follow edits"). `status` and the step
   takes a list of groups for a chunk: one extmark per group, the later groups with a higher priority (150, 151, ...), so the
   syntax colour and the tint both show.
 - **Card, winbar, panel.** The card (`dv.card`), after the version lines: `diff against REF · sha12 · +3 −2 ~1`
-  (`· new file` instead of the stats), then `view VIEW (FROM)` and the installed keys (`<leader>wd view`). The winbar has
-  ` Δ REF` after the role (and after the `@ref` of a step at a ref). The panel has a muted ` Δ` (`NvtourVia`) after the range.
+  (`· new file` instead of the stats), then `view VIEW (FROM)` and the installed keys (`<leader>wd view`, `<leader>wf flip`); while it is flipped, a third
+  line `old code @REF · <leader>wf new code`. The winbar has ` Δ REF` after the role (and after the `@ref` of a step at a ref), and ` (old)` after it in a flipped window. The panel has a muted ` Δ` (`NvtourVia`) after the range.
 - **Highlight groups** (`default = true`; the accents are the foreground of `Added`, `Removed` and `Changed`, else of
   `DiagnosticOk`, `DiagnosticError` and `DiagnosticWarn`, mixed over the `Normal` background): `NvtourDiffAdd` and
   `NvtourDiffDelete` (background, 12 %), `NvtourDiffAddText` and `NvtourDiffDeleteText` (background, 30 %),
   `NvtourDiffSignAdd`, `NvtourDiffSignDelete` and `NvtourDiffSignChange` (foreground, bold), `NvtourDiffOldNr` (the
-  removed accent mixed 50 % into the foreground) and `NvtourDiffFiller` (not used yet: the split view).
+  removed accent mixed 50 % into the foreground) and `NvtourDiffFiller` (the `╱` fillers of the split view, a muted foreground).
 
 **Output.** A step result has `diff` and `diff_view` (see §4, "status"). The text of `step`, `edit`, `goto` ends with `  Δ REF +A −D
 ~C` (`(new file)`). `apply --check` adds `  old O1-O2` (`old none` when there are no old lines). The warnings of the cut
 change and of no change are in the `warnings` list, and on stderr as `warning: ...`.
+
+### Diff steps: the split view
+
+A diff step whose view is `split` (`dv.view`) and whose file is at the base (not `missing`) shows its old
+code in a window of its own, on the left of the tour window. The old window shows the ref buffer of the base
+(`ensure_ref_buf`; it is the buffer of a `--ref` step on the same commit and file, when there is one). Each old
+line is next to the new line that goes with it. The tour window keeps the new code with the marks of the flip
+view (tints, changed words, `+`/`~` signs) and has no old virtual lines: `dv.draw_mode("split")` is `split`, and
+only `inline` puts the old lines above the new ones.
+
+**One function decides.** `dv.split_sync(opts)` compares what the current step needs (`dv.split_want`: `{ step,
+tour_win, ref, side }`, with `side = "left"`) with what there is (`S.dv_split`). It opens the window, uses it again,
+moves it or closes it, then draws it, aligns it and syncs its view. No other place opens or closes the window.
+It runs at the end of `make_current` (twice: first with `early`, which only makes the window, so the tour window has
+its final width when the step is drawn; then in full), at the end of `jump`, in `side.refresh` (so after `view`,
+`range_style` and `diff_view`), after an edit that made the steps stale (the diff changed), on `WinResized` and in
+`balance_side_diagram`. `reset` (`clear`, `start`) calls `dv.split_close`. Which buffer is old, which is new and
+which side gets the window are arguments of `dv.split_open(buf, tw, side, ref)` and of `dv.split_want`, so a later
+split view of another kind can use the same code.
+
+`S.dv_split = { win, tour_win, step, buf, new_buf, side, group, expect, anchors, cursor }`. `buf` is the buffer of
+the old side, `new_buf` the buffer of the tour window, `group` the autocmd group.
+
+**The window.** `nvim_open_win(buf, false, { split = "left", win = tour_win, width = floor(tour width / 2),
+noautocmd = true })`: the focus stays in the tour window, and `BufWinEnter` does not draw the steps of the buffer
+for it. It has `w:nvtour_diff_old = true`. `dv.split_options` sets its options after each change of its buffer
+(a window has other local values for another buffer) and on each draw:
+- `number`, `relativenumber`, `signcolumn`, `foldcolumn`, `wrap`, `linebreak` and `list` are the values of the
+  tour window;
+- `cursorline`, `scrollbind` and `cursorbind` are off: nvtour marks the cursor line and syncs the views itself;
+- `smoothscroll` is on, **only in this window**. The view of the old window can start inside a wrapped line
+  (`skipcol`), so `dv.place` can put any line on any row. The tour window keeps the options of the user;
+- `winbar` is ` old @REF` (`NvtourVia`) when the tour window has a winbar, else empty: both windows have one or
+  neither, so their rows line up.
+
+Another step with the split view uses the same window (`buffer N` with `noautocmd keepalt keepjumps` when its
+base is another buffer). When the tour window is another window, or in another tab, the old window closes and
+opens again next to it. A panel that opens or closes changes the widths, and `balance_side_diagram` gives the two
+windows the same width and draws them again.
+
+**Exclusions.** A window with `w:nvtour_diff_old` is never a tour window (`usable_tour_win`, and the anchor of
+`tour_win(..., create)`), a follow window (`follow.win`), or the diagram window of `balance_side_diagram`. `BufWinEnter` and `WinResized` do not draw the steps for it. `peek.step_at_cursor` gives the current
+step there. A key such as `]w` pressed in it jumps in the tour window.
+
+**Marks.** They are in `S.ns_dv`, scoped to the two windows with `pcall(nvim__ns_set, S.ns_dv, { wins = { old,
+tour } })` (set again on each draw). Without that function the marks are on all windows of the two buffers, as
+the notes are. `dv.split_draw` clears `ns_dv` in both buffers before each draw. The tour window also has its
+usual marks in `ns_steps`, and the fillers in `ns_dv`. On the old window (`dv.split_marks`):
+- each old line of a block: a tint `NvtourDiffDelete` (`hl_group` over the whole line with `hl_eol`, priority 110,
+  below the word spans, as the new lines: not `line_hl_group`; not with `vim.g.nvtour_diff_bg = false`), the
+  changed words `NvtourDiffDeleteText` (priority 130) and the sign `-` (`NvtourDiffSignDelete`). `dv.old_marks`
+  makes the tint and the words for the split view and for the flip;
+- two rules, always, also when the tour window has no rules (`dv.split_rules`, in the role colour
+  `NvtourFrame<Role>`): `── old @REF · O1-O2 ───` above `o1` (`O1` for one line, `no lines` for none) and a
+  plain line below `o2`. The width is the text width of the window, at most the note width limit plus 4;
+- the `old:` parts: the text `NvtourPartText`, the tag `(a)` at the end of the line, and the dim of a focus (the
+  tour window does not draw an old part in this view). The `--expect` texts in `o1..o2` get
+  `NvtourMark<Role>`;
+- the cursor line: a `CursorLine` mark (`hl_eol`, priority 90, below the tint) on the old line that the cursor
+  line of the tour window maps to (`dv.split_cursor`, on `CursorMoved` in the tour window). The cursor of the old
+  window does not move: that would scroll it.
+
+**Anchors and fillers.** `dv.split_anchors` gives pairs `{ new line, old line }` that must be on one screen row:
+`l1` and `o1`; each unchanged line of the range with its old line (`dv.map`); for each block its start on both sides
+(an empty side has the line where its lines would go), each pair of a block and the two lines after it, and the
+two lines after the block; and `l2 + 1` with `o2 + 1`. The pairs are in order on both sides.
+
+`dv.align` puts the fillers. It measures the rows of each anchor in both windows once, before it puts any filler
+(`dv.row_at`: `nvim_win_text_height` counts wrapped lines and virtual lines, such as the note, the rules and the
+old top rule). For the first anchor it compares the virtual lines above `l1` and above `o1`. For the others it
+compares the rows from the first anchor, with the fillers already put. The shorter side gets the difference as
+filler lines above the anchor row. A filler line is `╱` to the window width after a blank gutter
+(`NvtourDiffFiller`, `virt_lines_leftcol`). A row past the last line cannot have a line above it: the filler goes
+below the last line then. The fillers of a row are one extmark, so their order is ours. Alignment runs again on
+each draw: after a step is drawn, an edit, and `WinResized` (wrapping changes the heights).
+
+**Scroll sync.** There is no `scrollbind`: closed folds and virtual lines break it. The autocmds of the split
+(group `nvtour_dv`, made on open, deleted on close; they call `_G.nvtour._dv_event`, so they survive a runtime
+upgrade) are `WinScrolled`, `CursorMoved` and `WinClosed` of the two windows. `dv.sync(src)` runs for each of the
+two windows that scrolled, and also once after `scroll_to` of a jump and after the animation of a jump (the
+animation moves the view in frames). It does nothing when one of the windows shows another buffer (the fade of
+a jump does that for a moment). For the view `v` of `src` (`winsaveview`):
+1. The first anchor of `st.anchors` at or below the top line of `src`, when it is in the view of `src`, gets the
+   same row in the other window: `dv.place(other, line, row, cut)` finds the `topline`, `topfill` and, in the old window (`cut`), the `skipcol`
+   that put the line on that row. It counts closed folds, virtual lines and wrapped rows.
+2. Without such an anchor (outside the range, or out of the view), the `topline` of `src` is mapped through the hunks (`dv.map`,
+   with `back` from the old window), clipped to the line count. The other window shows as many virtual lines
+   above it as `src` shows (`fill - (fill_src - topfill)`, not below 0). It is near, not exact.
+3. The other window gets `topline`, `topfill`, `skipcol` and `leftcol` with `winrestview`. Its cursor line stays when
+   it is in the view, else it goes `scrolloff` lines below the top (`dv.in_view`): else nvim scrolls back to the
+   cursor.
+4. The view is stored in `S.dv_split.expect`. `WinScrolled` comes after a redraw, so it comes for the other
+   window too. A `WinScrolled` of that window with exactly that view is ignored (the guard against a loop).
+
+When the old window scrolls, the tour window cannot start inside a wrapped line (its options are the user's:
+no `smoothscroll`), so the anchor can be a row off there. The old window then moves to the row that the anchor has
+in the tour window. Its next `WinScrolled` finds the tour window where it must be, and the loop stops.
+`M._dv_sync(win)` runs the sync for the tests (there is no UI in them, so `WinScrolled` does not fire).
+
+**Folds.** `dv.split_folds` makes the closed folds of the tour window (`dv.closed_folds`: `foldclosed` and
+`foldclosedend`) in the old window, each one mapped through the hunks to old lines (`dv.make_folds`): manual folds
+(`foldmethod=manual`, `foldenable` when there is a closed fold, `foldminlines=0`, `foldlevel=0`, `zE`, then `N,Mfold`
+and `N,Mfoldclose`). nvtour made the window, so it does not save its options. It runs on each draw, and when
+the folds of the tour window change (`apply_folds`: `focus`, `focus --steps`, a refold; `unfocus_buf`).
+
+**Lifetime.** The window closes (`dv.split_close`: the state and the autocmds go first, then the marks in both
+buffers, then the window) when the current step does not need it any more: another step, another view, `edit` took
+the diff away, the step was removed, or `clear`. It closes the window only while it still has `w:nvtour_diff_old`;
+a window that was the last of its tab stays as a normal window. When the tour window closes, the old window
+closes too. When the user closes the old window (`:q`), `WinClosed` sets `S.dv_override[step] = "inline"` and
+clears the state. The step is drawn again inline, with the tour window at its full width, and the split does not
+open again for that step; `<leader>wd` can choose it again. `reset` clears the state before the window goes, so
+its `WinClosed` sets no view.
+
+`status` has `split = { win, step }` (nil when there is none) and prints `split: open (win W)`.
+
+### Diff steps: flip
+
+The flip key swaps the tour window of the current diff step between its new code and its old code, in place.
+The old code is the ref buffer of the base, with the step drawn on its old range `o1..o2`. The note, the card and
+the step do not change. The key again goes back to the new code. It is for the `inline` and `flip` views: the
+`split` view shows both sides already. (The `flip` view of a step is the one with the marks on the new lines and
+no old lines; this key is how the reader sees the old lines of it.)
+
+**The key.** `flip` (`<leader>wf`) is in `DEFAULT_KEYS`, in `KEYS.tour` after `diff_view`, and in `key_actions`
+(so it is in `keys_line`, the key line of the card). `:NvtourFlip` runs the same handler, `H.flip`. It returns `{ ok, flipped, message }`. A refusal
+is `ok = true` with `flipped = false`, because it is not an error: `nvtour: not a diff step`, `nvtour: a new file has
+no old code`, `nvtour: the split view shows both sides` (also `nvtour: the step has no lines`, `nvtour: the step is
+not in a window`). A flip gives `nvtour: old code @REF`, and the way back `nvtour: new code`. When the window
+cannot show the other side, the handler fails with exit 5 and the flip ends.
+
+`S.dv_flip = { step, win, shadow }` while it is flipped.
+
+**The shadow step.** The old side is drawn with a shadow of the step (`dv.shadow`): `setmetatable({ buf = old_buf,
+l1 = o1, l2 = o2, parts = ..., diff = false, shadow_of = step }, { __index = step })`. The range is the old range
+(for a step with no old lines, the one line where the new lines go). It takes all other fields from the step, also
+`n`, so `render_step` draws it as the current step: the note, the rules, the marker, the "next" line and the range
+style are as on the step. Its own fields (`extmark_ids`, `drawn_win`, `below`, ...) are on the shadow table, not on
+the step. The marks are in `ns_steps` of the old buffer, and they are deleted with `dv.flip_unmark`. The marks of the
+step stay in the new buffer. On the old lines of the blocks (`dv.old_marks`, the same function as the old window of
+the split view):
+- the tint `NvtourDiffDelete` (not with `vim.g.nvtour_diff_bg = false`) and the changed words
+  `NvtourDiffDeleteText`;
+- `-` in the first cell of the sign of the line (`dv.line_opts`; the second cell keeps the bar or the bracket);
+- the `--expect` texts.
+
+The parts keep their letters. An `old:` part is a normal part of its old lines. A new part on unchanged lines is
+on the old lines that it maps to (`dv.map`). A new part on changed lines is left out (`gone`: it has no tag).
+`part.focused` and `chapter_at` read the real step of a shadow, so a focus and a chapter are the same.
+
+**To the old code.**
+1. `from = anim.capture(win)`: `win` is the tour window of the step, and it must show the buffer of the step.
+2. `S.dv_flip` is set (the winbar and the card read it), and `dv.flip_swap(win, step, shadow, true)` runs. It shows
+   the old buffer with `anim.show` (`noautocmd`: no `BufWinEnter` draw, no `apply_folds`, no follow).
+3. **The view is mapped.** When `l1` of the step is in the view, its row stays (the top of its block, with the
+   note, is where it was). Else the top line is mapped through the hunks, with the same `topfill` rule as
+   `dv.sync`. The cursor and `leftcol` are mapped too. The tour window is the user's, so there is no
+   `smoothscroll`: the view is as near as it can be. When the range is not in the window then, `scroll_to`.
+4. **Folds.** The closed folds of the new buffer are made in the window for the old buffer (`dv.make_folds`, mapped
+   through the hunks). The fold options of the window are not saved or restored again: `focus` saved them, and Vim
+   keeps the manual folds and the options of each buffer in the window, and gives them back when the buffer comes
+   back. After the flip back, the folds of the new buffer are the ones of before.
+5. `render_step(shadow, win)` draws the old side.
+6. `anim.fade(win, from, shadow, done, nil)`: it is the same file at another version, so only the rows that differ
+   fade (see "Animation", "Rows that stay"). Without the animation (`anim.capture` gives nil) or without RGB
+   colours, the swap is drawn at once.
+
+The winbar has ` Δ REF (old)` in the flipped window. The card has a third diff line `old code @REF · <leader>wf
+new code` (the key part only when the key is installed), and its second line has `<leader>wf flip`.
+
+**Back to the new code.** The same in reverse: `dv.flip_swap(win, step, shadow, false)` maps the view back (`dv.map`
+with `back`), shows the new buffer, deletes the marks of the shadow (after the fade), draws the step again, and
+fades. When `unfocus` ran while it was flipped, the fold options that the new buffer needs are restored then
+(`BufWinEnter` does not fire).
+
+**The flip ends before anything else changes the step.** `dv.flip_end(keep_win)` clears `S.dv_flip`, deletes the
+marks of the shadow and shows the new buffer again without an extra animation, in these cases:
+- the current step changes: `make_current` for another step (follow mode in another window), `jump` (`next`,
+  `prev`, `goto`, a click). A jump gives `keep_win` the window that it shows a buffer in itself, so the fade starts
+  from the old view. `goto` of the same step shows the new code again;
+- `edit` or `remove` of the step, and an edit of the buffer that makes the step stale;
+- `view`, `range_style` and `diff_view` (`side.refresh` would draw the step again), `clear` and `start`.
+
+When the window shows another buffer (the user ran `:b other` in it), the next action only clears the state. nvtour
+never switches a buffer that the user chose. A `flip` key then makes a new flip.
+
+**While it is flipped.** Follow mode ignores the flipped window (`follow.win`): the old buffer can have steps at a
+ref, and they must not take the current step. Peek in it gives the current step. Part focus (`]r`, `[r`, the card
+links) works on the shadow: `S.part_focus.step` is the real step, and `part.redraw` draws the shadow. `part.jump`
+puts the cursor on the old line of the part (the first line for a part that was left out). `rerender_all`,
+`rerender_buf` of the old buffer and `WinResized` draw the shadow again (`dv.flip_redraw`), not the marks of the
+step in the old buffer.
+
+`status` prints `flip: old code @REF` and has `flipped = true` in `--json` while the current step is flipped.
 
 ### Links between steps
 
@@ -1068,7 +1270,9 @@ the range. With `opts.lists` it also runs `update_qf(n)` and `render_panel()`. `
 mode is off or the tour has no step; `:NvtourFollow` only flips the option. A move in a window that
 shows a buffer with a step starts a 100 ms timer of that window (`state.follow_timers[win]`, like the
 sheet link and the sync after an edit; `reset` and `:NvtourFollow` (off) cancel them). The window is
-a file window or a diagram window; the panel and the windows of a diff tab never count.
+a file window or a diagram window; the panel, the windows of a diff tab, the old window of a split view
+(`w:nvtour_diff_old`) and a tour window that is flipped (it shows the old code, and the steps at a ref in that buffer
+must not take the current step) never count.
 
 When the timer fires, the window must still show the same buffer. `sync_buf(buf)` reads the anchors.
 The step with the cursor line in `l1..l2` is chosen: the greatest `l1`, then the smallest `l2` (the
@@ -1163,7 +1367,8 @@ without a change of the current step (`make_current` is not called: no redraw of
 panel, quickfix or sheet change). The key (`peek` in `DEFAULT_KEYS`), `K` in the panel and
 `:NvtourPeek [N]` all call `H.peek({ n })`. The step is `n`, else the step of the panel line (when the
 current window is the panel), else the one under the cursor (`peek.step_at_cursor`: `sync_buf`, then the
-same choice as follow mode: greatest `l1`, then smallest `l2`; lost steps do not count). No step:
+same choice as follow mode: greatest `l1`, then smallest `l2`; lost steps do not count). In the old window of a
+split view and in a flipped window, the step is the current step. No step:
 `nvtour: no step here`. `n` out of range: `fail` (exit code 6; a warning in the user command). When a float
 is open, `H.peek` closes it first; the same step again (or no step) only closes: that is the toggle.
 
@@ -1548,7 +1753,7 @@ visual mode, and are free only when `maparg` is empty in both modes. Global norm
 and skip that key. `vim.g.nvtour_keys` is read (missing entries use the defaults), never written.
 
 The actions are in two sets. `KEYS.tour` is `next`, `prev`, `first`, `last`, `panel`, `clear`, `next_chapter`,
-`prev_chapter`, `peek`, `view`, `card`, `range_style`, `diff_view`, `animate`, `part_next` and `part_prev`. `KEYS.always` is
+`prev_chapter`, `peek`, `view`, `card`, `range_style`, `diff_view`, `flip`, `animate`, `part_next` and `part_prev`. `KEYS.always` is
 `mark` and `mark_note`.
 
 ```lua
@@ -1556,13 +1761,17 @@ DEFAULT_KEYS = {
   next = "]w", prev = "[w", first = "[W", last = "]W", panel = "<leader>wp", clear = "<leader>wc",
   next_chapter = "]c", prev_chapter = "[c", peek = "<leader>wk",
   view = "<leader>wv", card = "<leader>ws", range_style = "<leader>wr", diff_view = "<leader>wd",
-  animate = "<leader>wa", part_next = "]r", part_prev = "[r", mark = "<leader>wm", mark_note = "<leader>wM",
+  flip = "<leader>wf", animate = "<leader>wa", part_next = "]r", part_prev = "[r", mark = "<leader>wm", mark_note = "<leader>wM",
 }
 ```
 
 `mark` adds a mark on the cursor line or the selection; `mark_note` does the same and asks for a comment.
 `diff_view` goes to the next view of the current diff step (§6, "Diff steps"); on a step without a diff it says
-`nvtour: not a diff step`.
+`nvtour: not a diff step`. `flip` swaps the tour window between the new code and the old code of the current diff
+step (§6, "Diff steps: flip"). It says `nvtour: old code @REF` or `nvtour: new code`, and for a step it cannot flip
+(`nvtour: not a diff step`, `nvtour: a new file has no old code`, `nvtour: the split view shows both sides`) it says
+that, as a message and not as an error. The CLI shows the keys in the order of `KEYS.tour`
+(`format_keys`: `diff_view`, `flip`, `animate`).
 
 The ID key (`id`, default `<leader>wi`) is not in `KEYS`: the ID chunk installs it, also without the runtime
 (§3, "nvtour ID"), and `clear` or a runtime upgrade does not remove it.
@@ -1580,7 +1789,7 @@ User commands (defined on load, always available): `:NvtourNext`, `:NvtourPrev`,
 `:NvtourPeek [N]` (peeks step N, default the step under the cursor; see "Peek a step"), `:NvtourFollow`
 (flips `vim.g.nvtour_follow_cursor` and says the new state; see "Follow the cursor"), `:NvtourMarksClear`
 (removes all marks and says how many; see §5, "Marks"), `:NvtourView [inline|side|toggle]`, `:NvtourCard`,
-`:NvtourRangeStyle [STYLE]` (see §6, "Side view"), `:NvtourDiffView [inline|split|flip|auto]` (see §6, "Diff steps"), `:NvtourAnimate [on|off|toggle]` (see §6, "Animation"),
+`:NvtourRangeStyle [STYLE]` (see §6, "Side view"), `:NvtourDiffView [inline|split|flip|auto]` (see §6, "Diff steps"), `:NvtourFlip` (see §6, "Diff steps: flip"), `:NvtourAnimate [on|off|toggle]` (see §6, "Animation"),
 `:NvtourAsk [QUESTION]` and `:NvtourAnswers [show|hide|toggle|clear]` (see §16).
 
 The quickfix list also works (`:cnext`, `:cprev`, `:copen`); it moves the cursor only, not the
@@ -1592,10 +1801,13 @@ current step.
    scratch buffer. Never `:w`, `:edit!`, `:bd!`, `:qa`.
 2. Never change global options except `hidden = true`. Window-local fold options and the tour
    `winbar` are set locally, saved and restored per window (the panel's own window options are not
-   restored: nvtour closes that window). Highlight groups use `default = true`.
+   restored: nvtour closes that window; nor are those of the old window of the split view, which gets its options
+   only on that window, and 'smoothscroll' only there). A flip makes folds in the tour window for the old buffer
+   (Vim keeps the options of each buffer in the window; the focus saved those of the new one). Highlight groups use `default = true`.
 3a. Never replace a modified buffer that cannot be hidden (that would run `'autowrite'`).
-3. Never close windows/tabs we did not create (panel window, diff tabs, the peek float and the fade
-   curtain only). The fade shows the old buffer again for a moment with `'modifiable'` off, and
+3. Never close windows/tabs we did not create (panel window, diff tabs, the peek float, the fade
+   curtain and the old window of the split view only). The old window is one that nvtour makes, and it is closed
+   only while it still has `w:nvtour_diff_old` (`dv.split_close`). The fade shows the old buffer again for a moment with `'modifiable'` off, and
    always restores it.
 4. Never touch an nvim instance the user did not select (no broadcasting). The one exception is the probe's
    ID chunk (§3, "nvtour ID"): it sets `g:nvtour_id`, the `<leader>wi` key (only when free) and one
