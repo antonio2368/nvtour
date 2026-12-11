@@ -5578,7 +5578,7 @@ end
 --- the two lines of each pair and the lines after them; l2 + 1 and o2 + 1. In order on both sides.
 function dv.split_anchors(step, L)
   local out = {}
-  local function push(b, a)
+  local function push(b, a, early)
     local last = out[#out]
     if last then
       b, a = math.max(b, last[1]), math.max(a, last[2])
@@ -5586,7 +5586,7 @@ function dv.split_anchors(step, L)
         return
       end
     end
-    out[#out + 1] = { b, a }
+    out[#out + 1] = { b, a, early = early }
   end
   local l1, l2 = L.info.l1, L.info.l2 -- the range on the new side
   push(l1, L.info.o1)
@@ -5601,7 +5601,11 @@ function dv.split_anchors(step, L)
       local p = blk.pb[x]
       if p then
         push(p.b, p.a)
-        push(p.b + 1, p.a + 1)
+        -- The lines after the pair. When one side leaves the block there (the other side has more
+        -- lines in it), its line is the first after the block, with the rule of the range above it:
+        -- `early` names that side, and dv.align takes the row where those virtual lines start.
+        local nout, oout = p.b + 1 > blk.n2, p.a + 1 > blk.a2
+        push(p.b + 1, p.a + 1, nout ~= oout and (nout and "new" or "old") or nil)
       end
     end
     b = blk.n1 <= blk.n2 and (blk.n2 + 1) or blk.anchor
@@ -5634,7 +5638,8 @@ end
 
 --- Put filler lines so that the anchors (dv.split_anchors) of the split `st` (layout `L`) are on
 --- the same rows in both windows: for each anchor, the difference of the rows from the first one
---- (with the virtual lines above it) goes as filler above the anchor of the shorter side. The rows are
+--- (with the virtual lines above it) goes as filler above the anchor of the shorter side, before the
+--- other virtual lines there (a rule of the range: so the rules of both sides line up). The rows are
 --- measured once, before any filler. `put(buf, line, lines, first)` adds virtual lines above a line.
 function dv.align(st, L, put)
   local nw, nb, ow, ob = dv.ends(st)
@@ -5651,7 +5656,17 @@ function dv.align(st, L, put)
   local rows = {}
   local f = anchors[1]
   for k, an in ipairs(anchors) do
-    rows[k] = { dv.row_at(nw, an[1], f[1]), dv.row_at(ow, an[2], f[2]) }
+    local rn, fn = dv.row_at(nw, an[1], f[1])
+    local ro, fo = dv.row_at(ow, an[2], f[2])
+    -- The side that left its block early (see dv.split_anchors): the row where the virtual lines
+    -- above its line start. They come after the rest of the block (a rule of the range), so they
+    -- are not lines before the anchor; else the rest of the block gets fillers on both sides.
+    if an.early == "new" then
+      rn = rn - fn
+    elseif an.early == "old" then
+      ro = ro - fo
+    end
+    rows[k] = { rn, ro }
   end
   local _, fill_new = dv.row_at(nw, f[1], f[1])
   local _, fill_old = dv.row_at(ow, f[2], f[2])
@@ -5660,10 +5675,10 @@ function dv.align(st, L, put)
   for k, an in ipairs(anchors) do
     local y_new, y_old = rows[k][1] - base_new + add_new, rows[k][2] - base_old + add_old
     if y_new < y_old then
-      put(nb, an[1], dv.fillers(nw, y_old - y_new), k == 1)
+      put(nb, an[1], dv.fillers(nw, y_old - y_new), true)
       add_new = add_new + y_old - y_new
     elseif y_old < y_new then
-      put(ob, an[2], dv.fillers(ow, y_new - y_old), k == 1)
+      put(ob, an[2], dv.fillers(ow, y_new - y_old), true)
       add_old = add_old + y_new - y_old
     end
   end
@@ -7726,6 +7741,9 @@ H.edit = function(a)
   local suggest = step.suggest ~= nil
   if a.suggest ~= nil then
     suggest = a.suggest ~= ""
+  end
+  if view and not a.diff_view and not diff and not suggest then
+    view = nil -- the view of the diff or the suggestion that this edit removes goes with it
   end
   dv.check(diff, view, suggest, loc.diagram, loc.sha)
   local r

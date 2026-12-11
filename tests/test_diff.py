@@ -607,6 +607,12 @@ def test_edit_adds_changes_and_removes_the_diff(dcli, nv, repo):
     out = ok(dcli("edit", "1", "--diff", ""))
     assert "Δ" not in out and "diff" not in status(dcli)["steps"][0]
     ok(dcli("edit", "1", "--suggest", "x", "--diff-view", "flip"))  # a suggestion can have a view
+    ok(dcli("edit", "1", "--suggest", ""))  # the view goes with the suggestion that it removes
+    assert "diff_view" not in status(dcli)["steps"][0]
+    ok(dcli("edit", "1", "--diff", "base", "--diff-view", "split"))
+    ok(dcli("edit", "1", "--diff", ""))  # the same for a diff
+    assert "diff_view" not in status(dcli)["steps"][0]
+    fail(dcli("edit", "1", "--diff", "", "--diff-view", "split"), 2, "--diff-view needs --diff or --suggest")
     fail(dcli("edit", "5", "--diff", "base"), 6, "no such step 5")
     ok(dcli("diagram", "d", "-", "--format", "text", stdin="one\ntwo\n"))
     ok(dcli("step", "1-2", "--diagram", "d"))
@@ -2049,6 +2055,31 @@ def test_the_view_of_a_suggestion(dcli, nv, split):
     ok(dcli("step", "v.c:3", "--jump"))  # a step with no diff and no suggestion
     res = nv.exec_lua("return _G.nvtour.dispatch('diff_view', {})")
     assert not res["ok"] and "not a diff step" in res["error"]
+
+
+@pytest.mark.parametrize("view", ["side", "inline"])
+def test_a_block_that_ends_with_deleted_lines_gets_one_filler_per_line(dcli, nv, split, view):
+    """A changed line, then two deleted lines, at the end of the range: the side that leaves the block
+    after the pair has the rule of the range above its next line. That rule comes after the deleted
+    lines, so they get fillers on the other side only, before its rule (in the side view both sides
+    have a rule there, so the rules are on one row). It gave fillers on both sides when the rule
+    counted as a line before the deleted lines."""
+    nv.command(f"let g:nvtour_view = '{view}'")
+    ok(dcli("start", "End"))
+    sg_step(dcli, "v.c:5-7", ["    int sum = a + c;"])
+    nv.exec_lua("_G.nvtour.dispatch('diff_view', { mode = 'split' })")
+    tour, win = nv.current.window.handle, status(dcli)["split"]["win"]
+    real = find_buf(nv, "/v.c").handle
+    marks = dv_marks(nv, sg_buf(nv))
+    if view == "side":  # a rule above line 5 and below line 7 of the real side too: 2 fillers for 6 and 7
+        assert fills(dv_marks(nv, real)) == {} and fills(marks) == {5: 2}
+    else:  # no rules on the real side: one filler next to the top rule, the bottom rule next to line 7
+        assert fills(dv_marks(nv, real)) == {4: 1} and fills(marks) == {5: 1}
+    (at6,) = [d for d in marks if d["row"] == 5 and d.get("virt_lines_above")]
+    texts = [vtext(line) for line in at6["virt_lines"]]
+    assert all("╱" in x for x in texts[:-1]) and "─" in texts[-1]  # the fillers, then the rule
+    for b, a in ((5, 5), (6, 8), (7, 9)):
+        assert screen_row(nv, win, b) == screen_row(nv, tour, a), (b, a)
 
 
 def test_the_split_view_of_a_suggestion(dcli, nv, split):
