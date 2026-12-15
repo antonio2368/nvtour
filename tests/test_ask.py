@@ -338,7 +338,8 @@ def test_the_session_that_drives_nvim_is_asked_and_the_menu_shows_the_names(nv, 
         assert nv.exec_lua("return _G.prompts")[-1].startswith("Ask pi rigel (ws)")
         assert "pi rigel (ws)" in nv.exec_lua(
             "local b = vim.fn.bufnr('nvtour://answers'); local m = vim.api.nvim_buf_get_extmarks(b, -1, {0, 0}, {0, -1}, "
-            "{ details = true }); return m[1] and m[1][4].virt_text[1][1] or ''"
+            "{ details = true }); for _, x in ipairs(m) do if x[4].virt_text then return x[4].virt_text[1][1] end end; "
+            "return ''"
         )
         # An unknown or a dead pid in NVTOUR_PI is no driver: the menu shows the names.
         nv.exec_lua("_G.nvtour.state.asks.driver = nil")
@@ -365,3 +366,34 @@ def test_the_session_that_drives_nvim_is_asked_and_the_menu_shows_the_names(nv, 
         wait_state(nv, "done")
     finally:
         nv.exec_lua("vim.ui.select = _G.old_select")
+
+
+def test_the_answers_pane_draws_rules_bars_bullets_and_a_dim_scope_line(nv, cli, ui, bridge):
+    answer = "Lead.\n\n- one\n* two\n1. three\n\n```\n- code\n```\n\nI read a.txt only."
+    qid = "a000001"
+    bridge(script=[(0, {"ok": True, "queued": False}), (0.05, {"event": "answer", "id": qid, "text": answer})])
+    nv.exec_lua("return _G.nvtour.dispatch('ask', { question = 'q?', place = false })")
+    wait_state(nv, "done")
+    lines = answers_lines(nv)
+    assert "- one" in lines and "I read a.txt only." in lines  # the text stays as written
+    marks = nv.exec_lua(
+        "local b = _G.nvtour.state.asks.buf; local out = {}; "
+        "for _, m in ipairs(vim.api.nvim_buf_get_extmarks(b, _G.nvtour.state.ns_panel, 0, -1, { details = true })) do "
+        "  local d = m[4]; out[#out + 1] = { row = m[2] + 1, col = m[3], hl = d.hl_group or d.line_hl_group or '', "
+        "    virt = d.virt_text and d.virt_text[1][1] or '', conceal = d.conceal } end; return out"
+    )
+
+    def at(row):
+        return [m for m in marks if m["row"] == row]
+
+    head = next(i for i, line in enumerate(lines, 1) if line.startswith("## "))
+    assert any(m["conceal"] == "" and m["col"] == 0 for m in at(head))
+    assert {"NvtourAskHead", "NvtourAskTime"} <= {m["hl"] for m in at(head)}
+    assert any(m["virt"].startswith("─") for m in at(head - 1))
+    assert any(m["virt"] == "▎ " for m in at(lines.index("> q?") + 1))
+    assert any(m["virt"] == "•" for m in at(lines.index("- one") + 1))
+    assert any(m["virt"] == "•" for m in at(lines.index("* two") + 1))
+    assert any(m["hl"] == "NvtourAskBullet" for m in at(lines.index("1. three") + 1))
+    assert not at(lines.index("- code") + 1)  # inside a code fence
+    assert any(m["hl"] == "NvtourAskScope" for m in at(lines.index("I read a.txt only.") + 1))
+    assert not any(m["hl"] == "NvtourAskScope" for m in at(lines.index("Lead.") + 1))

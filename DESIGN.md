@@ -2258,6 +2258,15 @@ same.
   `> ` lines, a blank line, and the answer (or the state in italics; the text so far with `…` after it).
   `S.asks.line_map` maps lines to questions (`head` on the heading and the question). `clear` (`reset`) keeps
   this buffer when it deletes the other `nvtour://` buffers.
+- **Look** (`ask.decorate`, extmarks only: the text stays as written, because `<CR>`, a question on an answer
+  and the tests read it): a `─` rule (overlay, `NvtourAskRule`) on the blank line above each question; the
+  heading without `## ` (concealed) on a tinted line (`NvtourAskHead`), the time dim (`NvtourAskTime`) and the
+  place bright (`NvtourAskPlace`); the question with `▎ ` over its `> ` (`NvtourAskBar`) in bold
+  (`NvtourAskQuestion`); in an answer, `•` over a `-`, `*` or `+` bullet and the accent on `1.` (`NvtourAskBullet`),
+  not inside a code fence; the last paragraph of a done answer dim and italic (`NvtourAskScope`) when it says
+  what pi read or did not check (`ask.SCOPE`: italic, `I read `, `I checked `, `I did not `, ...) and is not the
+  only paragraph. `formatlistpat` (`-*+•>` and `1.`) with `breakindentopt=list:-1` (`ask.win_opts`) wraps a list
+  item and a question line under its text; `fillchars=eob: ` hides the `~` lines.
 - **Window:** the answers use the right window `S.panel.win` (the panel's window options, `ask.win_opts`):
   `ask.show` puts the buffer in it when it shows the panel or the answers, else opens a `split = "right",
   win = -1` window with the width of the panel. `ask.shown()` is true when that window shows the answers;

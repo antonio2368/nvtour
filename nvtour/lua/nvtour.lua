@@ -186,6 +186,16 @@ local function define_highlights(force)
   set("NvtourPanelFile", { link = "Directory" })
   set("NvtourPanelChapter", { link = "Title" }) -- the "## Name" line of a chapter (also in the winbar)
   set("NvtourPanelProgress", { link = "Comment" })
+  -- The answers pane (ask.decorate): the heading of a question is a tinted bar, a rule above it.
+  local ask_accent = hl_attr("Special", "fg") or hl_attr("Directory", "fg") or fg
+  set("NvtourAskHead", { bg = blend(fg, bg, 0.10) })
+  set("NvtourAskTime", { fg = blend(fg, bg, 0.55) })
+  set("NvtourAskPlace", { fg = hl_attr("Directory", "fg") or fg, bold = true })
+  set("NvtourAskRule", { fg = blend(fg, bg, 0.25) })
+  set("NvtourAskBar", { fg = ask_accent, bold = true }) -- the "▎" of the question
+  set("NvtourAskQuestion", { fg = fg, bold = true })
+  set("NvtourAskBullet", { fg = ask_accent, bold = true }) -- the "•" and "1." of the lists of an answer
+  set("NvtourAskScope", { fg = blend(fg, bg, 0.55), italic = true }) -- the closing "I read ..." paragraph
   set("NvtourLost", { link = "DiagnosticError" }) -- the "✗ lost" of a step whose lines are gone
   set("NvtourUserMark", { link = "DiagnosticHint" }) -- the "◆" sign of a mark of the user
   -- Diff steps: the accents of Added, Removed and Changed (nvim 0.10), else of Diagnostic*, as tints.
@@ -1859,6 +1869,7 @@ function ask.win_opts(win)
   wo.wrap = true
   wo.linebreak = true
   wo.breakindent = true
+  wo.breakindentopt = "list:-1" -- a wrapped list item (and question line) goes on under its text
   wo.conceallevel = 2 -- hides the markdown markers (`code`, **bold**) of the summary and the footer
   wo.concealcursor = "nc"
   wo.number = false
@@ -1868,6 +1879,7 @@ function ask.win_opts(win)
   wo.cursorline = true
   wo.foldenable = false
   wo.list = false
+  wo.fillchars = "eob: " -- no "~" below the last line
 end
 
 --- True when the right window (S.panel.win) shows the answers.
@@ -9440,6 +9452,8 @@ function ask.buf()
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "markdown"
   vim.bo[buf].modifiable = false
+  -- The bullets of the answers and the "> " of a question: a wrapped line goes on under the text.
+  vim.bo[buf].formatlistpat = [[^\s*\([-*+•>]\|\d\+[.)]\)\s\+]]
   part.start_markdown(buf)
   ask.map_keys(buf)
   S.asks.buf = buf
@@ -9515,6 +9529,7 @@ function ask.render()
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
   api.nvim_buf_clear_namespace(buf, S.ns_panel, 0, -1)
+  ask.decorate(buf, lines, map)
   local last = S.asks.list[#S.asks.list]
   if last then
     local open = 0
@@ -9530,6 +9545,99 @@ function ask.render()
     api.nvim_buf_set_extmark(buf, S.ns_panel, 0, 0, { virt_text = { { label, "NvtourPanelProgress" } }, virt_text_pos = "eol" })
   end
   ask.scroll()
+end
+
+ask.RULE = ("─"):rep(400) -- an overlay is cut at the edge of the window
+--- The first line of the last paragraph of an answer that says what pi read or did not check.
+ask.SCOPE = {
+  "^_.*_$", "^%*[^*].*%*$", "^I read ", "^I checked ", "^I ran ", "^I looked ", "^I did not ", "^I didn't ",
+  "^Not checked", "^Checked:", "^Sources?:",
+}
+
+function ask.is_scope(text)
+  for _, p in ipairs(ask.SCOPE) do
+    if text:find(p) then
+      return true
+    end
+  end
+  return false
+end
+
+--- The look of the answers pane, with extmarks on its markdown (the text stays as it is: `<CR>`, the
+--- questions on an answer and the tests read it): a rule on the blank line above each question, its
+--- heading as a tinted bar without the `## ` (the time dim, the place bright), the question with a `▎`
+--- instead of `> `, `•` for the `-`, `*` and `+` bullets of an answer (not in a code block), and the
+--- last paragraph of an answer dim when it says what pi read or did not check (ask.SCOPE).
+function ask.decorate(buf, lines, map)
+  local function mark(l, col, opts)
+    opts.priority = opts.priority or 150
+    pcall(api.nvim_buf_set_extmark, buf, S.ns_panel, l - 1, col, opts)
+  end
+  if (lines[1] or ""):sub(1, 2) == "# " then
+    mark(1, 0, { end_col = 2, conceal = "" })
+  end
+  if lines[3] then
+    mark(3, 0, { end_col = #lines[3], hl_group = "NvtourPanelProgress" })
+  end
+  local fence -- the opening fence of a code block in an answer
+  local paras = {} -- per question: the first and the last line of the last paragraph of its answer
+  for l, text in ipairs(lines) do
+    local m = map[l]
+    if m and m.head and text:sub(1, 3) == "## " then
+      fence = nil
+      if lines[l - 1] == "" then
+        mark(l - 1, 0, { virt_text = { { ask.RULE, "NvtourAskRule" } }, virt_text_pos = "overlay" })
+      end
+      mark(l, 0, { end_col = 3, conceal = "" })
+      mark(l, 0, { line_hl_group = "NvtourAskHead" })
+      local dot = text:find(" · ", 4, true)
+      mark(l, 3, { end_col = dot and (dot - 1) or #text, hl_group = "NvtourAskTime" })
+      if dot then
+        mark(l, dot - 1, { end_col = #text, hl_group = "NvtourAskPlace" })
+      end
+    elseif m and m.head and text:sub(1, 2) == "> " then
+      mark(l, 0, { virt_text = { { "▎ ", "NvtourAskBar" } }, virt_text_pos = "overlay" })
+      mark(l, 2, { end_col = #text, hl_group = "NvtourAskQuestion" })
+    elseif m then
+      local f = text:match("^%s*(```+)") or text:match("^%s*(~~~+)")
+      if fence then
+        if f and f:sub(1, 1) == fence:sub(1, 1) and #f >= #fence then
+          fence = nil
+        end
+      elseif f then
+        fence = f
+      else
+        local ind, bullet = text:match("^(%s*)[-*+]( )")
+        if bullet then
+          mark(l, #ind, { virt_text = { { "•", "NvtourAskBullet" } }, virt_text_pos = "overlay" })
+        else
+          local ind2, n = text:match("^(%s*)(%d+[.)]) ")
+          if n then
+            mark(l, #ind2, { end_col = #ind2 + #n, hl_group = "NvtourAskBullet" })
+          end
+        end
+      end
+      local p = paras[m.q]
+      if text == "" then
+        if p then
+          p.open = false
+        end
+      elseif not p then
+        paras[m.q] = { first = l, last = l, open = true, count = 1, fenced = f ~= nil or fence ~= nil }
+      elseif p.open then
+        p.last = l
+      else
+        p.first, p.last, p.open, p.count, p.fenced = l, l, true, p.count + 1, f ~= nil or fence ~= nil
+      end
+    end
+  end
+  for q, p in pairs(paras) do
+    if q.state == "done" and p.count > 1 and not p.fenced and ask.is_scope(lines[p.first]) then
+      for l = p.first, p.last do
+        mark(l, 0, { end_col = #lines[l], hl_group = "NvtourAskScope", priority = 160 })
+      end
+    end
+  end
 end
 
 --- Keep the newest question in view while the user is not in the window: its heading at the top,
