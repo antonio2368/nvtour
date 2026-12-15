@@ -9676,8 +9676,12 @@ function ask.show()
   local buf = ask.buf()
   local w = S.panel.win
   if valid_win(w) and (api.nvim_win_get_buf(w) == S.panel.buf or api.nvim_win_get_buf(w) == buf) then
+    if api.nvim_win_get_buf(w) == S.panel.buf then
+      S.asks.over_panel = true -- hiding the answers shows the panel again
+    end
     api.nvim_win_set_buf(w, buf)
   else
+    S.asks.over_panel = false -- hiding the answers closes their window
     local target = tour_win() or api.nvim_get_current_win()
     local width = math.max(40, math.min(70, math.floor(vim.o.columns * 0.3)))
     api.nvim_win_call(target, function()
@@ -9769,7 +9773,7 @@ function ask.map_keys(buf)
     run("answers", { mode = "hide" })
   end)
   map("<Tab>", function()
-    run("answers", { mode = "toggle" })
+    run("answers", { mode = "switch" })
   end)
 end
 
@@ -9787,7 +9791,9 @@ H.answers_open = function()
   return H.open({ file = file, line = l1, end_line = l2, flash_ms = 2000 })
 end
 
---- Show, hide or switch the answers. `toggle`: the answers -> the panel when there is a tour (else
+--- Show, hide or switch the answers. `toggle` (<leader>wQ): show the answers, or hide them and give the
+--- window back to what it showed before (the panel when the answers came over it and there is a tour,
+--- else no window). `switch` (<Tab> in the answers): the answers -> the panel when there is a tour (else
 --- hide); anything else -> the answers.
 H.answers = function(a)
   local mode = a.mode or "toggle"
@@ -9795,9 +9801,9 @@ H.answers = function(a)
     ask.show()
   elseif mode == "hide" then
     ask.hide()
-  elseif mode == "toggle" then
+  elseif mode == "toggle" or mode == "switch" then
     if ask.shown() then
-      if #S.tour.steps > 0 then
+      if #S.tour.steps > 0 and (mode == "switch" or S.asks.over_panel) then
         S.panel.user_closed = false
         panel_open(true)
       else
@@ -9817,7 +9823,7 @@ H.answers = function(a)
     ask.render()
     return { ok = true, shown = ask.shown(), count = n, message = ("nvtour: %d question(s) cleared"):format(n) }
   else
-    fail("answers: bad mode " .. tostring(mode) .. " (show, hide, toggle, clear)", 2)
+    fail("answers: bad mode " .. tostring(mode) .. " (show, hide, toggle, switch, clear)", 2)
   end
   return { ok = true, shown = ask.shown() }
 end
@@ -10113,7 +10119,7 @@ end, { nargs = "*", range = true })
 ucmd("NvtourAnswers", function(o)
   return dispatch("answers", { mode = o.args ~= "" and o.args or "toggle" })
 end, { nargs = "?", complete = function()
-  return { "show", "hide", "toggle", "clear" }
+  return { "show", "hide", "toggle", "switch", "clear" }
 end })
 ucmd("NvtourFollow", function()
   local on = not follow.on()

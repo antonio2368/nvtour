@@ -2271,7 +2271,7 @@ same.
   `ask.show` puts the buffer in it when it shows the panel or the answers, else opens a `split = "right",
   win = -1` window with the width of the panel. `ask.shown()` is true when that window shows the answers;
   `panel_shown()` stays true only for the panel buffer. `panel_open(force)`: when the answers are shown, only
-  `force` (the panel toggle of the user, `<Tab>`, `<leader>wQ`) switches to the panel; `nvtour panel` and the
+  `force` (the panel toggle of the user, `<Tab>`, `<leader>wQ` over the panel) switches to the panel; `nvtour panel` and the
   first step keep the answers (the `panel` status says so). `panel_close` keeps `S.panel.win` while it shows the
   answers. `ask.hide` closes the window unless it is the last one.
 - **Scroll** (`ask.scroll`, after each render, only when the pane is not the current window): the heading of
@@ -2279,9 +2279,12 @@ same.
 - **Keys:** in the answers, `<CR>` and `<LeftRelease>` (`H.answers_open`): on the heading, the place of the
   question; else the `path:L[-E]` under the cursor, else the first one of the line, whose file exists from
   the cwd of the pi session, the workspace or the cwd of nvim; it runs `H.open` with a 2 s flash. `<Tab>`:
-  `answers toggle`. `q`: hide. In the panel, `<Tab>`: `answers show`.
-- `H.answers { mode }`: `show`, `hide`, `toggle` (the answers shown: the panel when there is a tour, else hide;
-  else show), `clear`. `H.ask { question, place, bridge, pin }`: `bridge` is a pid or a name; `place` nil is the cursor line of the current
+  `answers switch`. `q`: hide. In the panel, `<Tab>`: `answers show`.
+- `H.answers { mode }`: `show`, `hide`, `toggle` (`<leader>wQ`; the answers shown: give the window back to
+  what it showed before, the panel when `S.asks.over_panel` and there is a tour, else hide; else show),
+  `switch` (`<Tab>` in the answers; the answers shown: the panel when there is a tour, else hide; else show),
+  `clear`. `ask.show` sets `S.asks.over_panel`: true when it puts the answers in the window of the panel,
+  false when it opens a new window (a panel that the user closed does not come back when the answers hide). `H.ask { question, place, bridge, pin }`: `bridge` is a pid or a name; `place` nil is the cursor line of the current
   window, `false` is none. `status` has `asks = { count, waiting, shown, bridges, pinned, driver }`.
 - **Keys of the ID chunk:** `ask` (`<leader>wq`, normal and visual) and `answers` (`<leader>wQ`) in
   `g:nvtour_keys`, with the rules of the `id` key (free only, one warning, `desc` marks ours). They are in

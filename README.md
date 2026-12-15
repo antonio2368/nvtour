@@ -587,8 +587,8 @@ ln -s ~/projects/nvtour/pi/nvtour-bridge.ts ~/.pi/agent/extensions/nvtour-bridge
 ```
 
 - **The pane:** the answers use the window of the [panel](#-keys), on the right. `<Tab>` in the answers or in
-  the panel switches between the two, and so does `<leader>wQ` (from any window; with no tour it shows or
-  hides the answers). A question opens the answers; the focus stays where it was. The agent's commands
+  the panel switches between the two. `<leader>wQ` (from any window) shows or hides the answers: hiding them
+  gives the window back to what it showed before (the panel, or no window when the panel was closed). A question opens the answers; the focus stays where it was. The agent's commands
   (`panel`, the first step of a tour) do not take the window from the answers.
 - **What the pane shows:** each question with its time, its place and the step, then the answer (or
   `waiting in the queue`, `the agent works on the question`, the text so far, `No answer: <reason>`). The
@@ -970,7 +970,7 @@ is skipped. The tour keys are set when a tour starts and removed by `clear`. The
 | `]r` / `[r` | focus the next / previous [part](#parts) of the current step (after the last one: no focus) |
 | `<leader>wm` / `<leader>wM` | mark the cursor line or the selection for the agent / the same, then ask for a comment (see [Marks](#marks)); normal and visual mode; always installed, also without a tour |
 | `<leader>wq` | ask pi about the cursor line or the selection; the answer shows on the right (see [Questions to pi](#questions-to-pi)); normal and visual mode |
-| `<leader>wQ` | switch the right window between the panel and the answers of pi |
+| `<leader>wQ` | show or hide the answers of pi (the panel comes back if it was open) |
 | `<leader>wi` | copy `Use nvtour nvim otter.` (the [nvtour ID](#which-nvim-the-nvtour-id) of this nvim), to tell the agent which nvim to use; installed by any probe of the agent, or by the `init.lua` line |
 | `<leader>wc` | clear everything |
 

@@ -397,3 +397,22 @@ def test_the_answers_pane_draws_rules_bars_bullets_and_a_dim_scope_line(nv, cli,
     assert not at(lines.index("- code") + 1)  # inside a code fence
     assert any(m["hl"] == "NvtourAskScope" for m in at(lines.index("I read a.txt only.") + 1))
     assert not any(m["hl"] == "NvtourAskScope" for m in at(lines.index("Lead.") + 1))
+
+
+def test_the_answers_key_gives_the_window_back_to_what_it_showed(nv, cli, ui, bridge):
+    bridge()
+    ok(cli("start", "Walk"))
+    ok(cli("step", "b.txt:2-3", "--note", "n"))
+    ok(cli("panel", "--toggle"))  # the user closes the panel
+    assert right_buf(nv) is None
+    wins = len(nv.windows)
+    press(nv, ANSWERS)  # no panel: a new window
+    assert right_buf(nv).endswith("nvtour://answers")
+    assert len(nv.windows) == wins + 1
+    press(nv, ANSWERS)  # the panel was closed: the window closes, the panel does not come back
+    assert right_buf(nv) is None
+    assert len(nv.windows) == wins
+    press(nv, ANSWERS)
+    nv.exec_lua("vim.api.nvim_set_current_win(_G.nvtour.state.panel.win)")
+    press(nv, "<Tab>")  # <Tab> in the answers still switches to the panel
+    assert right_buf(nv).endswith("nvtour://panel")
