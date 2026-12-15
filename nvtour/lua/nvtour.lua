@@ -1880,6 +1880,7 @@ function ask.win_opts(win)
   wo.foldenable = false
   wo.list = false
   wo.fillchars = "eob: " -- no "~" below the last line
+  wo.statuscolumn = "  " -- a left margin, also on wrapped lines (as the card, side.MARGIN)
 end
 
 --- True when the right window (S.panel.win) shows the answers.
@@ -9452,8 +9453,6 @@ function ask.buf()
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "markdown"
   vim.bo[buf].modifiable = false
-  -- The bullets of the answers and the "> " of a question: a wrapped line goes on under the text.
-  vim.bo[buf].formatlistpat = [[^\s*\([-*+•>]\|\d\+[.)]\)\s\+]]
   part.start_markdown(buf)
   ask.map_keys(buf)
   S.asks.buf = buf
@@ -9474,6 +9473,12 @@ end
 --- Draw the answers buffer: the questions in order, the oldest first, each with its answer.
 function ask.render()
   local buf = ask.buf()
+  -- Set on each render, not only when the buffer is made, so that a runtime upgrade reaches a pane that
+  -- is open. The bullets of the answers and the "> " of a question: a wrapped line goes on under the text.
+  vim.bo[buf].formatlistpat = [[^\s*\([-*+•>]\|\d\+[.)]\)\s\+]]
+  if ask.shown() then
+    ask.win_opts(S.panel.win)
+  end
   local lines = { "# Questions to pi", "" }
   local map = {}
   local hints = { "`<CR>` open a location" }
@@ -10146,6 +10151,7 @@ if PREV_VERSION ~= nil and PREV_VERSION ~= M.VERSION then
   end
   if valid_buf(S.asks.buf) then
     ask.map_keys(S.asks.buf)
+    pcall(ask.render) -- the look of the new runtime (its window options and extmarks) at once
   end
   for _, d in pairs(S.diagrams) do
     if valid_buf(d.buf) then

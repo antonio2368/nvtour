@@ -2266,7 +2266,10 @@ same.
   not inside a code fence; the last paragraph of a done answer dim and italic (`NvtourAskScope`) when it says
   what pi read or did not check (`ask.SCOPE`: italic, `I read `, `I checked `, `I did not `, ...) and is not the
   only paragraph. `formatlistpat` (`-*+•>` and `1.`) with `breakindentopt=list:-1` (`ask.win_opts`) wraps a list
-  item and a question line under its text; `fillchars=eob: ` hides the `~` lines.
+  item and a question line under its text; `fillchars=eob: ` hides the `~` lines; `statuscolumn` of 2 blanks is
+  a left margin, also on wrapped lines (the card has the same; the panel, in the same window, gets it too).
+  `ask.render` sets `formatlistpat` and, when the answers are shown, `ask.win_opts` each time, and a runtime
+  upgrade renders the answers again: an open pane gets the look of the new runtime at once.
 - **Window:** the answers use the right window `S.panel.win` (the panel's window options, `ask.win_opts`):
   `ask.show` puts the buffer in it when it shows the panel or the answers, else opens a `split = "right",
   win = -1` window with the width of the panel. `ask.shown()` is true when that window shows the answers;
