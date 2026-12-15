@@ -161,7 +161,10 @@ local function define_highlights(force)
   local code = hl_attr("@markup.raw", "fg") or hl_attr("String", "fg") or fg
   set("NvtourNote", { fg = blend(fg, bg, 0.80), italic = true })
   set("NvtourNoteBg", { bg = blend(fg, bg, 0.07) }) -- the band behind all virtual lines of a step
-  set("NvtourNoteCode", { fg = code, bg = blend(fg, bg, 0.16) })
+  -- Half way between the code colour and the text: many spans in a note or an answer do not outshine the
+  -- prose. No background: a tint goes to the edge of the window where `linebreak` wraps a span.
+  set("NvtourNoteCode", { fg = blend(code, fg, 0.5) })
+  set("@nvtour.code", { link = "NvtourNoteCode" }) -- the `code` of the card, the panel and the answers
   set("NvtourNoteBold", { fg = fg, bold = true, italic = true })
   set("NvtourNoteCollapsed", { fg = blend(fg, bg, 0.50), italic = true })
   set("NvtourNoteBorder", { fg = blend(fg, bg, 0.40) })
@@ -1833,7 +1836,7 @@ end
 -- and the links to parts, [words](a). The other links stay as typed: the [k] of KeyInfo[k] is no
 -- shortcut link, so its brackets are not concealed. In part: a Lua chunk has at most 200 locals.
 part.INLINE_QUERY = [[
-(code_span) @markup.raw @nospell
+(code_span) @nvtour.code @nospell
 (emphasis) @markup.italic
 (strong_emphasis) @markup.strong
 (strikethrough) @markup.strikethrough
@@ -10142,6 +10145,12 @@ if PREV_VERSION ~= nil and PREV_VERSION ~= M.VERSION then
   if S.keymaps_installed then
     remove_keymaps(KEYS.tour)
     install_keymaps(KEYS.tour)
+  end
+  -- The markdown buffers keep the highlighter of the old runtime (its part.INLINE_QUERY): start it again.
+  for _, b in ipairs({ S.panel.buf, S.card.buf, S.asks.buf }) do
+    if valid_buf(b) then
+      pcall(part.start_markdown, b)
+    end
   end
   if valid_buf(S.panel.buf) then
     map_panel_keys(S.panel.buf)

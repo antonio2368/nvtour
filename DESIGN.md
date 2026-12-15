@@ -581,7 +581,9 @@ exception is the changed lines of the current diff step (a light tint, §6, "Dif
 false` turns it off.
 `NvtourNumber<Role>`, `NvtourSign<Role>` and `NvtourLabel<Role>` use the accent as foreground and `NvtourMark<Role>` (bold, underlined in the accent; no `fg`, so the syntax colour
 stays) marks the `--expect` text. Also `NvtourNote`, `NvtourNoteCode` (fg of `@markup.raw` or
-`String`), `NvtourNoteBold`, `NvtourNoteCollapsed`, `NvtourNoteBorder`, `NvtourDim` (focus `--dim`),
+`String` blended half way to `Normal`, no background: many code spans do not outshine the prose, and a
+background would go to the window edge where `linebreak` wraps a span; the `@nvtour.code` capture of
+`part.INLINE_QUERY` links to it, so the card, the panel and the answers have the same colour), `NvtourNoteBold`, `NvtourNoteCollapsed`, `NvtourNoteBorder`, `NvtourDim` (focus `--dim`),
 `NvtourFlash`, `NvtourPanelCurrent`, `NvtourVia` and `NvtourViaLoc` (blended from `Directory`), all
 blended from `Normal`, `NvtourVersion` (fg of `Special`, bold), `NvtourNoteBg` (the band), `NvtourFrame<Role>` (the frame), and `NvtourPanelFile` (→
 `Directory`), `NvtourPanelProgress` (→ `Comment`). The groups of diff steps are in "Diff steps". A `User
@@ -1479,7 +1481,7 @@ before the heading and the collapsed note is indented below it). The frame costs
 screen lines per block; `scroll_to` counts them.
 
 **Band** (`vim.g.nvtour_note_style = "band"`). Each line has `NvtourNoteBg` (a light tint, blended from `Normal`) over the full window
-width: the chunks get `{ "NvtourNoteBg", group }` (so `NvtourNoteCode` keeps its own background), and
+width: the chunks get `{ "NvtourNoteBg", group }` (so the band shows under a group without a background, such as `NvtourNoteCode`), and
 blank padding goes to the window width. The lines start in the gutter (`virt_lines_leftcol`) with
 blank cells up to the code column (`textoff`), so the text is in the column of the code. In the
 current step the gutter has `▎` in `NvtourSign<Role>` in the column of the range bar, so one bar goes

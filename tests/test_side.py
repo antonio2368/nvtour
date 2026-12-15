@@ -218,6 +218,28 @@ def test_card_conceals_only_the_inline_links(cli, nv, side):
     assert concealed(line.index("`code`"))
 
 
+def test_code_in_the_card_has_the_muted_note_colour(cli, nv, side):
+    """`code` of the card is NvtourNoteCode, as in a note: half way from the code colour to the text, and
+    no background (a background goes to the window edge where `linebreak` wraps a span)."""
+    ok(cli("start", "Code"))
+    ok(cli("step", "a.txt:5", "--note", "Calls `evict()` here."))
+    dispatch(nv, "view", mode="side")
+    win, lines = card(nv)
+    buf = nv.api.win_get_buf(win)
+    row = next(i for i, line in enumerate(lines) if "`evict()`" in line)
+    groups = nv.exec_lua(
+        "local buf, row, col = ... "
+        "vim.treesitter.get_parser(buf):parse(true) "
+        "local out = {} for _, c in ipairs(vim.inspect_pos(buf, row, col).treesitter) do "
+        "out[#out + 1] = c.hl_group_link end return out",
+        buf, row, lines[row].index("evict"),
+    )
+    assert "NvtourNoteCode" in groups
+    hl = nv.exec_lua("return vim.api.nvim_get_hl(0, { name = 'NvtourNoteCode' })")
+    text = nv.exec_lua("return vim.api.nvim_get_hl(0, { name = 'Normal', link = false }).fg")
+    assert "bg" not in hl and hl["fg"] != text
+
+
 def test_card_keys(cli, nv, side):
     tour(cli)
     dispatch(nv, "view", mode="side")
