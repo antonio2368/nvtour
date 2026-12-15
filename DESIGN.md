@@ -2190,7 +2190,7 @@ The deck reader (`~/projects/deck`, its DESIGN §9) does the same for a page; th
 same.
 
 ```
-<leader>wq ─► nvtour.lua: place, step, vim.ui.input ──unix socket──► pi/nvtour-bridge.ts ──► pi.sendUserMessage
+<leader>wq ─► nvtour.lua: place, step, the box ──unix socket──► pi/nvtour-bridge.ts ──► pi.sendUserMessage
                   ▲                                     (kept open)        │ ask-capture.ts: the text of the
                   └───── {"event": "partial" | "answer" | "lost"} ◄────────┘ assistant messages after the marker
 ```
@@ -2242,7 +2242,7 @@ same.
   question, place, step, at, state, answer, reason, pid, name, cwd, close }`. `state`: `sending`, `queued` or `sent` (the `ok` line), `reading` (`started`),
   `answering` (`partial`), `done`, `lost`. Like the marks, the questions belong to the user: `start`,
   `clear` and a reload keep them; `answers clear` removes them (and closes their connections).
-- **Place** (`ask.place`, taken at the key, before the prompt): in a file window or a diagram, the selection
+- **Place** (`ask.place`, taken at the key, before the box opens): in a file window or a diagram, the selection
   (`selection_of`, the limits of `SEL`; with `previous`, the last one) or the cursor line, with `file`, `ref`,
   `ft`, `kind` (`cursor`, `line`, `char`, `block`); `:'<,'>NvtourAsk Q` gives the range. In the answers buffer:
   the selection, else the paragraph under the cursor of one answer, `kind = "answer"`, `of` = its question. In
@@ -2308,7 +2308,21 @@ same.
   the ID chunk, not in `KEYS`, so that they work from `init.lua` before the runtime: a press without
   `_G.nvtour` ends a visual selection (the `'<` `'>` marks keep it), runs `nvtour --socket v:servername status`
   (`g:nvtour_cmd`) with `vim.system`, then calls `M.ask_key({ previous = true })`.
-- User commands: `:NvtourAsk [QUESTION]` (with a range: those lines; without a question: the key's prompt),
+- **Box** (`ask.box_*`, `M.ask_box`): the question is written in `nvtour://ask` (`nofile`, `bufhidden=hide`,
+  markdown, editable), in a split above the right window (`split = "above", win = S.panel.win`, 30% of its
+  height, 4 to 12 lines, `winfixheight`); `ask.box_open` shows the answers first when they are not shown. The
+  winbar (`ask.box_title`, `%` doubled): `Ask pi <label> about <place> · <C-s> send · q close`. The cursor goes
+  to the end of the text in insert mode (`startinsert!`). `S.asks.draft = { buf, win, anchor, from, place,
+  bridge = { pid, name, cwd }, pin }`: the text is the draft, and it lives while the box is closed.
+  `M.ask_key` with a draft: a new place (not none, and not from the box itself) replaces the place of the
+  draft; the bridge is chosen again (`ask.choose`), else the bridge of the draft when it still runs, else the
+  menu. Keys of the buffer (they call `_G.nvtour.ask_box` at call time, for an upgraded runtime): `<C-s>`
+  (normal and insert) and `<CR>` (normal) send: `H.ask` with the place and the bridge of the draft; an empty
+  text is not sent (a warning); a failed send keeps the draft and the box. A sent question empties the buffer,
+  closes the box and forgets the place and the bridge. `q` (normal) closes the box (`ask.box_close`; the
+  focus goes back to the window of the key, `from`). A `WinClosed` of the right window under the box
+  (`anchor`: `ask.hide`, `<leader>wQ`, `q` in the answers) closes the box (scheduled). `reset` keeps the buffer.
+- User commands: `:NvtourAsk [QUESTION]` (with a range: those lines; without a question: the box),
   `:NvtourAnswers [show|hide|toggle|clear]`.
 - Locals: the main chunk is at the limit of 200 local variables; everything of this section is in the table
   `ask` (declared before the panel code).

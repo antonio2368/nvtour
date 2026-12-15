@@ -6664,7 +6664,8 @@ local function reset(keep_panel)
     S.card.user_closed = false
   end
   for _, b in ipairs(api.nvim_list_bufs()) do
-    local keep = (keep_panel and b == S.panel.buf) or b == S.asks.buf -- the answers are the user's
+    -- The answers and the draft of a question are the user's.
+    local keep = (keep_panel and b == S.panel.buf) or b == S.asks.buf or (S.asks.draft and b == S.asks.draft.buf)
     if not keep and valid_buf(b) and api.nvim_buf_get_name(b):match("^nvtour://") then
       pcall(api.nvim_buf_delete, b, { force = true })
     end
@@ -9958,14 +9959,150 @@ H.ask = function(a)
   return { ok = true, id = q.id, bridge = bridge.pid, name = bridge.name, message = "nvtour: asked pi " .. ask.label(bridge) }
 end
 
---- The ask key: take the place now (a visual selection ends), then ask for the question, and the
---- pi session when more than one could take it. `o.mode`: the mode at the key; `o.previous`: the
---- visual mode ended already (the runtime was loaded first), use the last selection.
+-- The compose box (nvtour://ask): an editable buffer in a split above the right window, where the user
+-- writes the question. It stays open when the user goes to another window, and keeps its text (the
+-- draft) when it closes: `q` closes it, <C-s> (and <CR> in normal mode) sends the question and
+-- empties it. S.asks.draft = { buf, win, anchor, from, place, bridge = { pid, name, cwd }, pin }.
+
+--- True when the window of the box is open.
+function ask.box_shown()
+  local d = S.asks.draft
+  return d ~= nil and valid_win(d.win) and valid_buf(d.buf) and api.nvim_win_get_buf(d.win) == d.buf
+end
+
+function ask.box_buf()
+  local d = S.asks.draft
+  if valid_buf(d.buf) then
+    return d.buf
+  end
+  local buf = api.nvim_create_buf(false, true)
+  unique_name("nvtour://ask", buf)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "markdown"
+  -- The keys call the runtime at call time, so that an upgraded runtime gets them.
+  local function act(what)
+    return function()
+      if _G.nvtour and _G.nvtour.ask_box then
+        _G.nvtour.ask_box(what)
+      end
+    end
+  end
+  local o = { buffer = buf, nowait = true, silent = true }
+  vim.keymap.set({ "n", "i" }, "<C-s>", act("send"), o)
+  vim.keymap.set("n", "<CR>", act("send"), o)
+  vim.keymap.set("n", "q", act("hide"), o)
+  d.buf = buf
+  return buf
+end
+
+--- The winbar of the box: the pi session, the place, the keys. '%' is doubled for the statusline.
+function ask.box_title()
+  local d = S.asks.draft
+  local about = d.place and (" about " .. ask.place_name(d.place)) or ""
+  local text = ("Ask pi %s%s"):format(d.bridge and ask.label(d.bridge) or "?", about)
+  return "%#NvtourPanelChapter# " .. text:gsub("%%", "%%%%") .. "%* %#NvtourAskTime#· <C-s> send · q close%*"
+end
+
+--- Open the box above the right window (the answers, shown first) and go to its end in insert mode.
+function ask.box_open()
+  local d = S.asks.draft
+  local buf = ask.box_buf()
+  local cur = api.nvim_get_current_win()
+  if cur ~= d.win then
+    d.from = cur
+  end
+  if not ask.box_shown() then
+    if not ask.shown() then
+      ask.show()
+    end
+    local anchor = S.panel.win
+    local height = math.max(4, math.min(12, math.floor(api.nvim_win_get_height(anchor) * 0.3)))
+    d.win = api.nvim_open_win(buf, true, { split = "above", win = anchor, height = height })
+    d.anchor = anchor
+    local wo = vim.wo[d.win]
+    wo.winfixheight = true
+    wo.wrap, wo.linebreak = true, true
+    wo.number, wo.relativenumber = false, false
+    wo.signcolumn, wo.foldcolumn, wo.statuscolumn = "no", "0", " "
+    wo.fillchars = "eob: "
+  end
+  vim.wo[d.win].winbar = ask.box_title()
+  api.nvim_set_current_win(d.win)
+  local last = api.nvim_buf_line_count(buf)
+  api.nvim_win_set_cursor(d.win, { last, #(api.nvim_buf_get_lines(buf, last - 1, last, false)[1] or "") })
+  vim.cmd("startinsert!")
+end
+
+--- Close the window of the box (the draft stays) and go back to the window of the ask key.
+function ask.box_close()
+  local d = S.asks.draft
+  if not d then
+    return
+  end
+  local was = d.win
+  d.win, d.anchor = nil, nil
+  if valid_win(was) then
+    if api.nvim_get_current_win() == was then
+      vim.cmd("stopinsert")
+      if valid_win(d.from) then
+        api.nvim_set_current_win(d.from)
+      end
+    end
+    pcall(api.nvim_win_close, was, true)
+  end
+end
+
+--- The keys of the box: `send` the text (an empty one is not sent), or `hide` the box.
+function M.ask_box(what)
+  local d = S.asks.draft
+  if not d or not valid_buf(d.buf) then
+    return
+  end
+  if what == "hide" then
+    ask.box_close()
+    return
+  end
+  local text = vim.trim(table.concat(api.nvim_buf_get_lines(d.buf, 0, -1, false), "\n"))
+  if text == "" then
+    notify("nvtour: the question is empty (q closes the box)", vim.log.levels.WARN)
+    return
+  end
+  local res = _G.nvtour.dispatch("ask", { question = text, place = d.place or false, bridge = d.bridge.pid, pin = d.pin })
+  if not res.ok then
+    notify(res.error, vim.log.levels.WARN) -- the draft stays: the user can send it again
+    return
+  end
+  api.nvim_buf_set_lines(d.buf, 0, -1, false, {})
+  ask.box_close()
+  d.place, d.bridge, d.pin = nil, nil, false
+end
+
+-- The box goes with the right window: hiding the answers (or closing that window) closes the box.
+api.nvim_create_autocmd("WinClosed", {
+  group = aug,
+  callback = function(ev)
+    local d = S.asks.draft
+    if d and d.anchor and tonumber(ev.match) == d.anchor then
+      vim.schedule(ask.box_close)
+    end
+  end,
+})
+
+--- The ask key: take the place now (a visual selection ends), choose the pi session (a menu when more
+--- than one could take it), and open the box for the question. With a draft, the box keeps its text;
+--- a new place replaces the place of the draft (none, from a window without a place, keeps it).
+--- `o.mode`: the mode at the key; `o.previous`: the visual mode ended already (the runtime was loaded
+--- first), use the last selection.
 function M.ask_key(o)
   o = o or {}
   local mode = o.mode or api.nvim_get_mode().mode
+  local d = S.asks.draft or {}
+  S.asks.draft = d
+  local in_box = valid_buf(d.buf) and api.nvim_get_current_buf() == d.buf
   local ok, place = pcall(ask.place, { mode = mode, previous = o.previous })
-  if not ok then
+  if not ok or in_box then
     place = nil
   end
   if SEL.kind[mode] then
@@ -9976,20 +10113,24 @@ function M.ask_key(o)
     notify("nvtour: no pi session with the nvtour bridge runs", vim.log.levels.WARN)
     return
   end
+  if place then
+    d.place = place
+  end
+  place = d.place
   local function go(bridge, pin)
-    local prompt = ("Ask pi %s%s: "):format(ask.label(bridge), place and (" about " .. ask.place_name(place)) or "")
-    vim.ui.input({ prompt = prompt }, function(text)
-      if text and vim.trim(text) ~= "" then
-        local res = _G.nvtour.dispatch("ask", { question = text, place = place or false, bridge = bridge.pid, pin = pin })
-        if not res.ok then
-          notify(res.error, vim.log.levels.WARN)
-        end
-      end
-    end)
+    d.bridge, d.pin = { pid = bridge.pid, name = bridge.name, cwd = bridge.cwd }, pin or false
+    ask.box_open()
   end
   local b = ask.choose(bridges, place)
+  if not b and d.bridge then -- the session of the draft, when it still runs
+    for _, x in ipairs(bridges) do
+      if x.pid == d.bridge.pid then
+        b = x
+      end
+    end
+  end
   if b then
-    go(b, false)
+    go(b, d.bridge ~= nil and d.bridge.pid == b.pid and d.pin)
     return
   end
   vim.ui.select(bridges, {

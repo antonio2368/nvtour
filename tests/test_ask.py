@@ -84,17 +84,17 @@ class FakeBridge:
 
 @pytest.fixture()
 def ui(nv, cli):
-    """The runtime is loaded; vim.notify collects in _G.msgs; vim.ui.input answers with _G.answer_text.
-    At the end: the questions are cleared, the answers hidden, the tour cleared."""
+    """The runtime is loaded; vim.notify collects in _G.msgs. At the end: the questions and the draft are
+    cleared, the box closed, the answers hidden, the tour cleared."""
     ok(cli("status"))
-    nv.exec_lua(
-        "_G.msgs = {}; _G.old_notify = vim.notify; vim.notify = function(m) table.insert(_G.msgs, m) end; "
-        "_G.old_input = vim.ui.input; _G.prompts = {}; "
-        "vim.ui.input = function(o, cb) table.insert(_G.prompts, o.prompt); cb(_G.answer_text) end"
-    )
+    nv.exec_lua("_G.msgs = {}; _G.old_notify = vim.notify; vim.notify = function(m) table.insert(_G.msgs, m) end")
     yield lambda: nv.exec_lua("return _G.msgs")
-    nv.exec_lua("vim.notify = _G.old_notify; vim.ui.input = _G.old_input")
+    nv.command("stopinsert")
+    nv.exec_lua("vim.notify = _G.old_notify")
     nv.exec_lua(
+        "local d = _G.nvtour.state.asks.draft; if d then _G.nvtour.ask_box('hide'); "
+        "if d.buf and vim.api.nvim_buf_is_valid(d.buf) then vim.api.nvim_buf_set_lines(d.buf, 0, -1, false, {}) end; "
+        "d.place, d.bridge, d.pin = nil, nil, false end; "
         "_G.nvtour.dispatch('answers', { mode = 'clear' }); _G.nvtour.dispatch('answers', { mode = 'hide' }); "
         "local a = _G.nvtour.state.asks; a.pinned, a.driver, a.pinned_seq, a.driver_seq = nil, nil, 0, 0; "
         "_G.nvtour.dispatch('clear', {})"
@@ -115,8 +115,29 @@ def bridge(sandbox):
         b.close()
 
 
-def press(nv, keys):
-    nv.api.feedkeys(nv.replace_termcodes(keys, True, False, True), "mx", False)
+def press(nv, keys, flags="mx"):
+    nv.api.feedkeys(nv.replace_termcodes(keys, True, False, True), flags, False)
+
+
+def box(nv):
+    """The box of the question: its window (or None), its winbar, its lines, the mode."""
+    return nv.exec_lua(
+        "local d = _G.nvtour and _G.nvtour.state.asks.draft or {}; local w = d.win and vim.api.nvim_win_is_valid(d.win) and d.win; "
+        "local lines = d.buf and vim.api.nvim_buf_is_valid(d.buf) and vim.api.nvim_buf_get_lines(d.buf, 0, -1, false) or {}; "
+        "return { win = w or nil, winbar = w and vim.wo[w].winbar or '', lines = lines, "
+        "current = w and vim.api.nvim_get_current_win() == w or false, mode = vim.api.nvim_get_mode().mode }"
+    )
+
+
+def ask(nv, text, keys=ASK):
+    """Press the ask key (after `keys` before it) and write `text`: the box is in insert mode, so the
+    keys are text (the feed ends insert mode at its end). Then send it with <C-s>. Returns the box as
+    it was before the send."""
+    press(nv, keys + text)
+    seen = box(nv)
+    assert seen.get("win") and seen["current"] and seen["lines"] == text.split("\n"), seen
+    press(nv, "<C-s>")
+    return seen
 
 
 def wait_state(nv, state, timeout=5.0):
@@ -145,8 +166,7 @@ def test_ask_key_sends_the_cursor_line_and_shows_the_answer(nv, cli, ui, bridge,
     b = bridge()
     nv.command("edit a.txt")
     nv.api.win_set_cursor(nv.current.window, [3, 0])
-    nv.exec_lua("_G.answer_text = 'what does this do?'")
-    press(nv, ASK)
+    seen = ask(nv, "what does this do?", ASK)
     wait_state(nv, "done")
     (req,) = b.requests
     assert req["cmd"] == "ask"
@@ -155,7 +175,8 @@ def test_ask_key_sends_the_cursor_line_and_shows_the_answer(nv, cli, ui, bridge,
     assert text.startswith(f"[nvtour ask {qid}] what does this do?\n")
     assert "Place: a.txt:3 (the cursor line):\n```text\nline 3 of a\n```" in text
     assert "tour" not in text.split("Place:")[1]  # no tour, no step
-    assert nv.exec_lua("return _G.prompts")[0].startswith("Ask pi ws about a.txt:3")
+    assert "Ask pi ws about a.txt:3" in seen["winbar"]
+    assert box(nv).get("win") is None and box(nv)["lines"] == [""]  # sent: the box closes, the draft is empty
     lines = answers_lines(nv)
     assert lines[0] == "# Questions to pi"
     assert any(line.startswith("## ") and line.endswith("· a.txt:3") for line in lines)
@@ -174,8 +195,7 @@ def test_visual_selection_and_the_tour_step_are_in_the_question(nv, cli, ui, bri
     ok(cli("step", "b.txt:2-3", "--label", "the start", "--role", "fault", "--note", "Why `two`?"))
     nv.command("edit a.txt")
     nv.api.win_set_cursor(nv.current.window, [5, 0])
-    nv.exec_lua("_G.answer_text = 'and these?'")
-    press(nv, "Vj" + ASK)
+    ask(nv, "and these?", "Vj" + ASK)
     wait_state(nv, "done")
     text = b.requests[0]["args"]["text"]
     assert "Place: a.txt:5-6 (the selected lines):\n```text\nline 5 of a\nline 6 of a\n```" in text
@@ -245,8 +265,7 @@ def test_a_question_on_an_answer_quotes_its_paragraph(nv, cli, ui, bridge):
     row = answers_lines(nv).index("It reads the line.") + 1
     nv.exec_lua("vim.api.nvim_set_current_win(_G.nvtour.state.panel.win)")
     nv.api.win_set_cursor(nv.current.window, [row, 0])
-    nv.exec_lua("_G.answer_text = 'why?'")
-    press(nv, ASK)
+    ask(nv, "why?")
     wait_state(nv, "done")
     text = b.requests[1]["args"]["text"]
     assert f"The user quotes your answer to {first}:\n```markdown\nIt reads the line.\n```" in text
@@ -286,8 +305,7 @@ def test_the_bridge_whose_cwd_holds_the_file_is_chosen(nv, cli, ui, bridge, sand
         "_G.old_select = vim.ui.select; vim.ui.select = function(items, o, cb) _G.choices = #items; cb(items[1]) end"
     )
     try:
-        nv.exec_lua("_G.answer_text = 'again'")
-        press(nv, ASK)
+        ask(nv, "again")
         wait_state(nv, "done")
         assert nv.exec_lua("return _G.choices") == 2
         first = min(mine, twin, key=lambda x: x.pid)
@@ -304,11 +322,16 @@ def test_the_ask_key_loads_the_runtime_when_it_is_missing(nv, cli, ui, bridge, s
     wrapper.chmod(0o755)
     nv.command("edit a.txt")
     nv.api.win_set_cursor(nv.current.window, [2, 0])
-    nv.exec_lua(f"vim.g.nvtour_cmd = '{wrapper}'; _G.answer_text = 'boot?'")
+    nv.exec_lua(f"vim.g.nvtour_cmd = '{wrapper}'")
     nv.exec_lua("_G.saved_nvtour = _G.nvtour; _G.nvtour = nil")
     try:
         press(nv, ASK)
         deadline = time.time() + 20
+        while time.time() < deadline and not box(nv)["current"]:
+            time.sleep(0.05)
+        assert box(nv)["current"], nv.exec_lua("return _G.msgs")
+        assert box(nv)["mode"] == "i"
+        press(nv, "boot?<C-s>", "m")  # the box waits in insert mode: the keys go to it, not to a nested normal mode
         while time.time() < deadline and not b.requests:
             time.sleep(0.05)
         assert b.requests, nv.exec_lua("return _G.msgs")
@@ -331,11 +354,10 @@ def test_the_session_that_drives_nvim_is_asked_and_the_menu_shows_the_names(nv, 
     try:
         ok(cli("status", env_extra={"NVTOUR_PI": str(twin.pid)}))
         assert nv.exec_lua("return _G.nvtour.state.asks.driver") == twin.pid
-        nv.exec_lua("_G.answer_text = 'one'")
-        press(nv, ASK)
+        seen = ask(nv, "one")
         wait_state(nv, "done")
         assert len(twin.requests) == 1 and mine.requests == [] and nv.exec_lua("return _G.labels") is None
-        assert nv.exec_lua("return _G.prompts")[-1].startswith("Ask pi rigel (ws)")
+        assert "Ask pi rigel (ws)" in seen["winbar"]
         assert "pi rigel (ws)" in nv.exec_lua(
             "local b = vim.fn.bufnr('nvtour://answers'); local m = vim.api.nvim_buf_get_extmarks(b, -1, {0, 0}, {0, -1}, "
             "{ details = true }); for _, x in ipairs(m) do if x[4].virt_text then return x[4].virt_text[1][1] end end; "
@@ -345,8 +367,7 @@ def test_the_session_that_drives_nvim_is_asked_and_the_menu_shows_the_names(nv, 
         nv.exec_lua("_G.nvtour.state.asks.driver = nil")
         ok(cli("status", env_extra={"NVTOUR_PI": "999999999"}))
         assert nv.exec_lua("return _G.nvtour.state.asks.driver") is None
-        nv.exec_lua("_G.answer_text = 'two'")
-        press(nv, ASK)
+        ask(nv, "two")
         wait_state(nv, "done")
         labels = nv.exec_lua("return _G.labels")
         assert [x.split()[0] for x in labels] == ["vega", "rigel"] if mine.pid < twin.pid else ["rigel", "vega"]
@@ -356,8 +377,8 @@ def test_the_session_that_drives_nvim_is_asked_and_the_menu_shows_the_names(nv, 
         other = min(mine, twin, key=lambda x: x.pid)
         ok(cli("status", env_extra={"NVTOUR_PI": str(other.pid)}))
         before = len(other.requests)
-        nv.exec_lua("_G.labels = nil; _G.answer_text = 'three'")
-        press(nv, ASK)
+        nv.exec_lua("_G.labels = nil")
+        ask(nv, "three")
         wait_state(nv, "done")
         assert len(other.requests) == before + 1 and nv.exec_lua("return _G.labels") is None
         # `bridge` can be the name.
@@ -416,3 +437,67 @@ def test_the_answers_key_gives_the_window_back_to_what_it_showed(nv, cli, ui, br
     nv.exec_lua("vim.api.nvim_set_current_win(_G.nvtour.state.panel.win)")
     press(nv, "<Tab>")  # <Tab> in the answers still switches to the panel
     assert right_buf(nv).endswith("nvtour://panel")
+
+
+def test_the_box_keeps_the_draft_moves_the_place_and_sends_many_lines(nv, cli, ui, bridge, sandbox):
+    """The box of the question stays open when the user goes to another window, `q` closes it and keeps
+    the text, the ask key on other code moves the place, <CR> in normal mode sends all the lines."""
+    b = bridge()
+    nv.command("edit a.txt")
+    file_win = nv.current.window.handle
+    nv.api.win_set_cursor(nv.current.window, [2, 0])
+    wins = len(nv.windows)
+    press(nv, ASK + "first line")
+    seen = box(nv)
+    assert seen["current"] and seen["lines"] == ["first line"] and "a.txt:2" in seen["winbar"] and "<C-s> send" in seen["winbar"]
+    assert right_buf(nv).endswith("nvtour://answers")
+    assert len(nv.windows) == wins + 2  # the answers and the box above them
+    assert nv.exec_lua(
+        "local d = _G.nvtour.state.asks.draft; local p = _G.nvtour.state.panel.win; "
+        "return vim.fn.win_screenpos(d.win)[1] < vim.fn.win_screenpos(p)[1] "
+        "and vim.fn.win_screenpos(d.win)[2] == vim.fn.win_screenpos(p)[2]"
+    )
+    # Leave the box: it stays open with its text.
+    nv.exec_lua(f"vim.api.nvim_set_current_win({file_win})")
+    assert box(nv).get("win") and box(nv)["lines"] == ["first line"]
+    # The ask key on other lines: the same text, the new place, the cursor at the end in insert mode.
+    nv.api.win_set_cursor(nv.current.window, [5, 0])
+    press(nv, "Vj" + ASK + " more")
+    seen = box(nv)
+    assert seen["lines"] == ["first line more"] and "a.txt:5-6" in seen["winbar"]
+    assert len(nv.windows) == wins + 2  # the same box
+    # q closes the box, the draft stays; the key opens it again with the text.
+    press(nv, "q")
+    assert box(nv).get("win") is None and box(nv)["lines"] == ["first line more"]
+    assert nv.current.window.handle == file_win
+    assert b.requests == []
+    # A clear (the end of a tour) keeps the draft.
+    ok(cli("clear"))
+    assert box(nv)["lines"] == ["first line more"]
+    nv.api.win_set_cursor(nv.current.window, [3, 0])
+    press(nv, ASK + "<CR>second line")
+    seen = box(nv)
+    assert seen["lines"] == ["first line more", "second line"] and "a.txt:3" in seen["winbar"]
+    # Hiding the answers closes the box too.
+    nv.exec_lua(f"vim.api.nvim_set_current_win({file_win})")
+    press(nv, ANSWERS)
+    deadline = time.time() + 2
+    while time.time() < deadline and box(nv).get("win"):
+        time.sleep(0.02)
+    assert box(nv).get("win") is None and right_buf(nv) is None
+    # An empty box is not sent; <CR> in normal mode sends all the lines.
+    press(nv, ASK)
+    nv.exec_lua("local d = _G.nvtour.state.asks.draft; vim.api.nvim_buf_set_lines(d.buf, 0, -1, false, { '', '' })")
+    press(nv, "<CR>")
+    assert b.requests == [] and box(nv)["current"]
+    assert any("empty" in m for m in ui())
+    nv.exec_lua("local d = _G.nvtour.state.asks.draft; vim.api.nvim_buf_set_lines(d.buf, 0, -1, false, { 'one', '', 'two' })")
+    press(nv, "<CR>")
+    wait_state(nv, "done")
+    text = b.requests[0]["args"]["text"]
+    assert text.startswith(f"[nvtour ask {b.requests[0]['args']['id']}] one\n\ntwo\n")
+    assert "Place: a.txt:3 (the cursor line)" in text
+    assert box(nv).get("win") is None and box(nv)["lines"] == [""]
+    assert nv.current.window.handle == file_win
+    lines = answers_lines(nv)
+    assert "> one" in lines and "> two" in lines

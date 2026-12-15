@@ -575,9 +575,10 @@ The agent reads the marks with `nvtour marks`. The output looks like `where`:
 ### Questions to pi
 
 You can ask a pi session a question from nvim, and read the answer in
-nvim. Put the cursor on a line (or select lines or text) and press `<leader>wq`. nvim asks `Ask pi vega (<project>)
-about a.cpp:88-90:`. The question goes to pi as a user message, with the place, its text and the current step of
-the tour. pi answers in its chat as usual, and nvim shows the answer in the **answers pane** on the right, while
+nvim. Put the cursor on a line (or select lines or text) and press `<leader>wq`. A box opens above the answers
+pane, in insert mode, with the title `Ask pi vega (<project>) about a.cpp:88-90`. Write the question there and
+send it with `<C-s>` (or `<CR>` in normal mode). The question goes to pi as a user message, with the place, its
+text and the current step of the tour. pi answers in its chat as usual, and nvim shows the answer in the **answers pane** on the right, while
 the agent writes it.
 
 Install the bridge, a pi extension, once:
@@ -586,6 +587,12 @@ Install the bridge, a pi extension, once:
 ln -s ~/projects/nvtour/pi/nvtour-bridge.ts ~/.pi/agent/extensions/nvtour-bridge.ts
 ```
 
+- **The box:** a normal buffer (`nvtour://ask`), so all of vim works in it, and a question can have many lines.
+  It is a window above the answers: you can go to another window (`<C-w>`) and come back, and the box stays
+  open with its text. `q` (normal mode) closes it and keeps the text: the next `<leader>wq` opens it again
+  with the text. When you press `<leader>wq` on other code while you write, the question is about the new
+  place (the title shows it). A sent question empties the box and closes it; to discard a question, delete
+  its text. Hiding the answers closes the box too. `clear` and `start` keep the text.
 - **The pane:** the answers use the window of the [panel](#-keys), on the right. `<Tab>` in the answers or in
   the panel switches between the two. `<leader>wQ` (from any window) shows or hides the answers: hiding them
   gives the window back to what it showed before (the panel, or no window when the panel was closed). A question opens the answers; the focus stays where it was. The agent's commands
@@ -613,8 +620,8 @@ ln -s ~/projects/nvtour/pi/nvtour-bridge.ts ~/.pi/agent/extensions/nvtour-bridge
 - **The answers are yours:** `clear` and `start` keep them, like the marks. `:NvtourAnswers clear` removes
   them. They live in the nvim process only. If the pi session ends (or the agent writes no text), the
   question shows `No answer`.
-- **Commands:** `:NvtourAsk [QUESTION]` asks (with a range, about those lines; without a question, it asks for
-  one), `:NvtourAnswers [show|hide|toggle|clear]`.
+- **Commands:** `:NvtourAsk [QUESTION]` asks (with a range, about those lines; without a question, it opens
+  the box), `:NvtourAnswers [show|hide|toggle|clear]`.
 - The keys are installed by the ID chunk (the `init.lua` line of [the nvtour ID](#which-nvim-the-nvtour-id)),
   so they work before any `nvtour` command: the first press loads the runtime with `nvtour status`
   (`vim.g.nvtour_cmd`, default `nvtour`). Change them with `ask` and `answers` in `vim.g.nvtour_keys`.
@@ -969,7 +976,7 @@ is skipped. The tour keys are set when a tour starts and removed by `clear`. The
 | `<leader>wa` | turn the [animation](#animation) of jumps on or off |
 | `]r` / `[r` | focus the next / previous [part](#parts) of the current step (after the last one: no focus) |
 | `<leader>wm` / `<leader>wM` | mark the cursor line or the selection for the agent / the same, then ask for a comment (see [Marks](#marks)); normal and visual mode; always installed, also without a tour |
-| `<leader>wq` | ask pi about the cursor line or the selection; the answer shows on the right (see [Questions to pi](#questions-to-pi)); normal and visual mode |
+| `<leader>wq` | ask pi about the cursor line or the selection: write the question in the box above the answers, `<C-s>` sends it, `q` closes the box and keeps the text; the answer shows on the right (see [Questions to pi](#questions-to-pi)); normal and visual mode |
 | `<leader>wQ` | show or hide the answers of pi (the panel comes back if it was open) |
 | `<leader>wi` | copy `Use nvtour nvim otter.` (the [nvtour ID](#which-nvim-the-nvtour-id) of this nvim), to tell the agent which nvim to use; installed by any probe of the agent, or by the `init.lua` line |
 | `<leader>wc` | clear everything |

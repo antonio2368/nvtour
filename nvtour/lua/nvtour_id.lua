@@ -14,7 +14,8 @@
 -- pid is not a live nvim is stale and is taken over. Returns the ID.
 --
 -- It also installs the keys of the questions to pi (`g:nvtour_keys.ask`, default <leader>wq, normal and
--- visual; `g:nvtour_keys.answers`, default <leader>wQ), so that they work before the runtime is loaded:
+-- visual: it opens the box of the question above the answers; `g:nvtour_keys.answers`, default <leader>wQ),
+-- so that they work before the runtime is loaded:
 -- they load it with `nvtour status` (`g:nvtour_cmd`, default "nvtour") when it is missing.
 
 local uv = vim.uv or vim.loop
