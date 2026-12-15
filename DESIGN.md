@@ -581,13 +581,25 @@ exception is the changed lines of the current diff step (a light tint, §6, "Dif
 false` turns it off.
 `NvtourNumber<Role>`, `NvtourSign<Role>` and `NvtourLabel<Role>` use the accent as foreground and `NvtourMark<Role>` (bold, underlined in the accent; no `fg`, so the syntax colour
 stays) marks the `--expect` text. Also `NvtourNote`, `NvtourNoteCode` (fg of `@markup.raw` or
-`String` blended half way to `Normal`, no background: many code spans do not outshine the prose, and a
+`String` blended half way to `Normal`; with a palette its full orange, as in the deck reader; no background: many code spans do not outshine the prose, and a
 background would go to the window edge where `linebreak` wraps a span; the `@nvtour.code` capture of
 `part.INLINE_QUERY` links to it, so the card, the panel and the answers have the same colour), `NvtourNoteBold`, `NvtourNoteCollapsed`, `NvtourNoteBorder`, `NvtourDim` (focus `--dim`),
 `NvtourFlash`, `NvtourPanelCurrent`, `NvtourVia` and `NvtourViaLoc` (blended from `Directory`), all
 blended from `Normal`, `NvtourVersion` (fg of `Special`, bold), `NvtourNoteBg` (the band), `NvtourFrame<Role>` (the frame), and `NvtourPanelFile` (→
 `Directory`), `NvtourPanelProgress` (→ `Comment`). The groups of diff steps are in "Diff steps". A `User
 NvtourHighlights` autocmd runs after they are defined.
+
+Palette (`pal` in the runtime): for a colorscheme in `pal.PALETTES` (by `vim.g.colors_name`, dark
+background only; `vim.g.nvtour_palette` = a name or `false`), the accents, the text colour that the
+blends start from, `Directory`, `Special`, the code colour and the diff colours come from the palette and
+not from the colorscheme. The only palette is `gruvbox`: the gruvbox-material "mix" colours, as in the
+deck reader. Reason: gruvbox defines no `Diagnostic*`/`Added`/`Removed`/`Changed` groups, so the role
+accents were the pastel defaults of nvim, and its bright accents are stark in prose. The card and the
+right pane (panel, answers) set `winhighlight = pal.WINHL`, which remaps `Normal`, the markdown headings,
+`@markup.list`, `@markup.quote`, `@markup.link.label` and `@punctuation.special` to `NvtourPane*`
+groups. Without a palette these groups (and `NvtourPanelFile`, `NvtourPanelChapter`,
+`NvtourPanelProgress`, `NvtourLost`, `NvtourUserMark`) link to the colorscheme groups, so the look does
+not change.
 
 Only the **current** step (`n == tour.current`) is drawn in full. The other steps keep the
 line-number highlight, the end-of-line marker and a one-line note; the bar, the full note and the

@@ -1028,6 +1028,7 @@ vim.g.nvtour_range_style = "rules+spotlight"  -- how the side view marks the ran
 vim.g.nvtour_diff_view = "inline"             -- the view of diff steps and suggestions: "inline" | "split" | "flip" (default "auto": chosen from the change)
 vim.g.nvtour_diff_bg = false                  -- no tint on the changed lines of a diff step or a suggestion (default true; signs and changed words stay)
 vim.g.nvtour_sheet_cmd = "sheet"              -- the command for steps with --sheet (default "sheet")
+vim.g.nvtour_palette = false                  -- the colours of the colorscheme, not the soft palette of nvtour (see Highlight groups)
 ```
 
 - **Winbar:** set only in a window that has no winbar of its own (from you or a plugin). `clear` removes it.
@@ -1043,6 +1044,12 @@ vim.g.nvtour_sheet_cmd = "sheet"              -- the command for steps with --sh
 
 Each role takes its accent colour from the colorscheme (see [Roles](#roles)). The range has no background,
 so syntax highlighting stays intact. Only the changed lines of a diff step or a suggestion get a light tint.
+
+With **gruvbox** (dark), nvtour uses its own softer palette instead: the gruvbox-material "mix" colours, the
+same as the deck reader (gruvbox defines no `Diagnostic*` groups, so the accents would be the pastel
+defaults of nvim). The card, the panel and the answers remap their markdown groups (`Normal`, the headings,
+lists, quotes, links) with `winhighlight` to `NvtourPane*` groups: the palette colours with gruvbox, else
+links to the groups of the colorscheme. `vim.g.nvtour_palette = false` turns the palette off.
 
 In the names below, `{...}` is one of `Fault`, `Flow`, `Fix`, `Context`, `Info`.
 

@@ -240,6 +240,22 @@ def test_code_in_the_card_has_the_muted_note_colour(cli, nv, side):
     assert "bg" not in hl and hl["fg"] != text
 
 
+def test_gruvbox_gets_the_soft_palette_and_the_card_remaps_markdown(cli, nv, side):
+    """With gruvbox, nvtour uses the gruvbox-material "mix" colours (the deck reader has the same); the
+    card remaps the markdown groups to nvtour groups. vim.g.nvtour_palette = false keeps the links."""
+    tour(cli)
+    dispatch(nv, "view", mode="side")
+    win, _ = card(nv)
+    winhl = dict(m.split(":") for m in nv.api.win_get_option(win, "winhighlight").split(","))
+    assert winhl["Normal"] == "NvtourPaneText" and winhl["@markup.heading.1.markdown"] == "NvtourPaneH1"
+    scheme = ("local off = ... if off then vim.g.nvtour_palette = false else vim.g.nvtour_palette = nil end vim.cmd('hi clear') vim.g.colors_name = 'gruvbox' "
+              "vim.cmd('doautocmd ColorScheme') local function hl(n) return vim.api.nvim_get_hl(0, { name = n }) end "
+              "return { hl('NvtourSignFault').fg, hl('NvtourPaneH3').fg, hl('NvtourPanelChapter').link or '' }")
+    assert nv.exec_lua(scheme, False) == [0xF2594B, 0xE9B143, ""]
+    sign, h3, chapter = nv.exec_lua(scheme, True)
+    assert sign != 0xF2594B and h3 is None and chapter == "Title"
+
+
 def test_card_keys(cli, nv, side):
     tour(cli)
     dispatch(nv, "view", mode="side")

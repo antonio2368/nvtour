@@ -109,12 +109,52 @@ local DEFAULT_KEYS = {
 -- fallback). The range is never given a background: the accent colours the bar in the sign column,
 -- the line numbers, the label and the note number, so the code keeps its syntax colours.
 local ROLES = {
-  fault = { accent = "DiagnosticError", fallback = 0xfb4934 },
-  flow = { accent = "DiagnosticInfo", fallback = 0x83a598 },
-  fix = { accent = "DiagnosticOk", fallback = 0xb8bb26 },
-  context = { accent = "DiagnosticWarn", fallback = 0xfabd2f },
-  info = { accent = "DiagnosticHint", fallback = 0x8ec07c },
+  fault = { accent = "DiagnosticError", fallback = 0xfb4934, colour = "red" },
+  flow = { accent = "DiagnosticInfo", fallback = 0x83a598, colour = "blue" },
+  fix = { accent = "DiagnosticOk", fallback = 0xb8bb26, colour = "green" },
+  context = { accent = "DiagnosticWarn", fallback = 0xfabd2f, colour = "yellow" },
+  info = { accent = "DiagnosticHint", fallback = 0x8ec07c, colour = "aqua" },
 }
+
+-- The colours of nvtour for a colorscheme that it knows, by vim.g.colors_name: softer than the
+-- colorscheme, the same as the deck reader. gruvbox: the gruvbox-material "mix" colours (gruvbox
+-- has no Diagnostic* and Added/Removed/Changed groups, so without this the accents are the pastel
+-- defaults of nvim). vim.g.nvtour_palette = false keeps the colours of the colorscheme; a name
+-- picks a palette. One table: the main chunk has at most 200 locals.
+local pal = {}
+pal.PALETTES = {
+  gruvbox = {
+    fg = 0xe2cca9, fg4 = 0xa89984, gray = 0x928374, red = 0xf2594b, green = 0xb0b846,
+    yellow = 0xe9b143, blue = 0x80aa9e, aqua = 0x8bba7f, orange = 0xf28534, purple = 0xd3869b,
+  },
+}
+
+function pal.get()
+  if vim.g.nvtour_palette == false or vim.o.background == "light" then
+    return nil
+  end
+  return pal.PALETTES[vim.g.nvtour_palette or vim.g.colors_name or ""]
+end
+
+-- The markdown groups of the card, the panel and the answers, remapped in their windows (pal.WINHL)
+-- to nvtour groups: these link to the colorscheme, or have the colours of the palette.
+pal.PANE_GROUPS = {
+  { "Normal", "NvtourPaneText" },
+  { "NormalNC", "NvtourPaneText" },
+  { "@markup.heading.1.markdown", "NvtourPaneH1" },
+  { "@markup.heading.2.markdown", "NvtourPaneH2" },
+  { "@markup.heading.3.markdown", "NvtourPaneH3" },
+  { "@markup.heading.4.markdown", "NvtourPaneH4" },
+  { "@markup.heading.5.markdown", "NvtourPaneH5" },
+  { "@markup.heading.6.markdown", "NvtourPaneH6" },
+  { "@markup.list", "NvtourPaneList" },
+  { "@markup.quote", "NvtourPaneQuote" },
+  { "@markup.link.label", "NvtourPaneLink" },
+  { "@punctuation.special", "NvtourPanePunct" },
+}
+pal.WINHL = table.concat(vim.tbl_map(function(m)
+  return m[1] .. ":" .. m[2]
+end, pal.PANE_GROUPS), ",")
 
 local function cap(s)
   return s:sub(1, 1):upper() .. s:sub(2)
@@ -141,7 +181,10 @@ end
 local function define_highlights(force)
   local dark = vim.o.background ~= "light"
   local bg = hl_attr("Normal", "bg") or (dark and 0x1d2021 or 0xfbf1c7)
-  local fg = hl_attr("Normal", "fg") or (dark and 0xebdbb2 or 0x3c3836)
+  local P = pal.get()
+  local fg = P and P.fg or hl_attr("Normal", "fg") or (dark and 0xebdbb2 or 0x3c3836)
+  local directory = P and P.green or hl_attr("Directory", "fg") or fg
+  local special = P and P.orange or hl_attr("Special", "fg")
   local function set(name, spec)
     if not force then
       spec.default = true
@@ -150,7 +193,7 @@ local function define_highlights(force)
   end
   for role, g in pairs(ROLES) do
     local R = cap(role)
-    local accent = hl_attr(g.accent, "fg") or g.fallback
+    local accent = P and P[g.colour] or hl_attr(g.accent, "fg") or g.fallback
     set("NvtourNumber" .. R, { fg = accent, bold = true })
     set("NvtourSign" .. R, { fg = accent, bold = true })
     set("NvtourLabel" .. R, { fg = accent, bold = true, italic = true })
@@ -158,19 +201,20 @@ local function define_highlights(force)
     -- No fg, so the syntax colour of the --expect text stays.
     set("NvtourMark" .. R, { bold = true, underline = true, sp = accent })
   end
-  local code = hl_attr("@markup.raw", "fg") or hl_attr("String", "fg") or fg
+  local code = P and P.orange or hl_attr("@markup.raw", "fg") or hl_attr("String", "fg") or fg
   set("NvtourNote", { fg = blend(fg, bg, 0.80), italic = true })
   set("NvtourNoteBg", { bg = blend(fg, bg, 0.07) }) -- the band behind all virtual lines of a step
   -- Half way between the code colour and the text: many spans in a note or an answer do not outshine the
   -- prose. No background: a tint goes to the edge of the window where `linebreak` wraps a span.
-  set("NvtourNoteCode", { fg = blend(code, fg, 0.5) })
+  -- With a palette: the full orange of the palette, as inline code in the deck reader.
+  set("NvtourNoteCode", { fg = P and P.orange or blend(code, fg, 0.5) })
   set("@nvtour.code", { link = "NvtourNoteCode" }) -- the `code` of the card, the panel and the answers
   set("NvtourNoteBold", { fg = fg, bold = true, italic = true })
   set("NvtourNoteCollapsed", { fg = blend(fg, bg, 0.50), italic = true })
   set("NvtourNoteBorder", { fg = blend(fg, bg, 0.40) })
   set("NvtourVia", { fg = blend(fg, bg, 0.65) })
-  set("NvtourViaLoc", { fg = blend(hl_attr("Directory", "fg") or fg, bg, 0.85) })
-  set("NvtourVersion", { fg = hl_attr("Special", "fg") or fg, bold = true })
+  set("NvtourViaLoc", { fg = blend(directory, bg, 0.85) })
+  set("NvtourVersion", { fg = special or fg, bold = true })
   set("NvtourSuggest", { fg = fg }) -- suggested code without a syntax group
   set("NvtourStrike", { strikethrough = true }) -- the lines that a suggestion replaces (no fg: syntax stays)
   set("NvtourDim", { fg = blend(fg, bg, 0.35) })
@@ -184,27 +228,43 @@ local function define_highlights(force)
   set("NvtourFlash", { bg = blend(fg, bg, 0.25) })
   set("NvtourPanelCurrent", { bg = blend(fg, bg, 0.12), bold = true })
   set("NvtourDiagramLine", { fg = blend(fg, bg, 0.55) }) -- the box and arrow characters of a diagram
-  set("NvtourDiagramLink", { fg = hl_attr("Directory", "fg") or fg, underline = true })
+  set("NvtourDiagramLink", { fg = directory, underline = true })
   set("NvtourCardTitle", { fg = fg, bold = true }) -- the label of the step in the card of the side view
-  set("NvtourPanelFile", { link = "Directory" })
-  set("NvtourPanelChapter", { link = "Title" }) -- the "## Name" line of a chapter (also in the winbar)
-  set("NvtourPanelProgress", { link = "Comment" })
+  -- A spec from the palette, else a link to the group of the colorscheme.
+  local function own(name, link, spec)
+    set(name, P and spec or { link = link })
+  end
+  own("NvtourPanelFile", "Directory", { fg = P and P.green, bold = true })
+  own("NvtourPanelChapter", "Title", { fg = P and P.green, bold = true }) -- the "## Name" line of a chapter (also in the winbar)
+  own("NvtourPanelProgress", "Comment", { fg = P and P.gray })
+  -- The text of the card, the panel and the answers (pal.WINHL): headings as the deck reader.
+  own("NvtourPaneText", "Normal", { fg = fg, bg = hl_attr("Normal", "bg") })
+  own("NvtourPaneH1", "@markup.heading.1.markdown", { fg = P and P.green, bold = true })
+  own("NvtourPaneH2", "@markup.heading.2.markdown", { fg = P and P.green, bold = true })
+  own("NvtourPaneH3", "@markup.heading.3.markdown", { fg = P and P.yellow, bold = true })
+  own("NvtourPaneH4", "@markup.heading.4.markdown", { fg = P and P.yellow, bold = true })
+  own("NvtourPaneH5", "@markup.heading.5.markdown", { fg = P and P.yellow })
+  own("NvtourPaneH6", "@markup.heading.6.markdown", { fg = P and P.fg4 })
+  own("NvtourPaneList", "@markup.list", { fg = P and P.gray })
+  own("NvtourPaneQuote", "@markup.quote", { fg = P and P.fg4 })
+  own("NvtourPaneLink", "@markup.link.label", { fg = P and P.blue })
+  own("NvtourPanePunct", "@punctuation.special", { fg = P and P.gray })
   -- The answers pane (ask.decorate): the heading of a question is a tinted bar, a rule above it.
-  local ask_accent = hl_attr("Special", "fg") or hl_attr("Directory", "fg") or fg
+  local ask_accent = special or directory
   set("NvtourAskHead", { bg = blend(fg, bg, 0.10) })
   set("NvtourAskTime", { fg = blend(fg, bg, 0.55) })
-  set("NvtourAskPlace", { fg = hl_attr("Directory", "fg") or fg, bold = true })
+  set("NvtourAskPlace", { fg = directory, bold = true })
   set("NvtourAskRule", { fg = blend(fg, bg, 0.25) })
   set("NvtourAskBar", { fg = ask_accent, bold = true }) -- the "▎" of the question
   set("NvtourAskQuestion", { fg = fg, bold = true })
   set("NvtourAskBullet", { fg = ask_accent, bold = true }) -- the "•" and "1." of the lists of an answer
   set("NvtourAskScope", { fg = blend(fg, bg, 0.55), italic = true }) -- the closing "I read ..." paragraph
-  set("NvtourLost", { link = "DiagnosticError" }) -- the "✗ lost" of a step whose lines are gone
-  set("NvtourUserMark", { link = "DiagnosticHint" }) -- the "◆" sign of a mark of the user
+  own("NvtourLost", "DiagnosticError", { fg = P and P.red }) -- the "✗ lost" of a step whose lines are gone
+  own("NvtourUserMark", "DiagnosticHint", { fg = P and P.aqua }) -- the "◆" sign of a mark of the user
   -- Diff steps: the accents of Added, Removed and Changed (nvim 0.10), else of Diagnostic*, as tints.
-  local added = hl_attr("Added", "fg") or hl_attr("DiagnosticOk", "fg") or 0xb8bb26
-  local removed = hl_attr("Removed", "fg") or hl_attr("DiagnosticError", "fg") or 0xfb4934
-  local changed = hl_attr("Changed", "fg") or hl_attr("DiagnosticWarn", "fg") or 0xfabd2f
+  local added = P and P.green or hl_attr("Added", "fg") or hl_attr("DiagnosticOk", "fg") or 0xb8bb26
+  local removed = P and P.red or hl_attr("Removed", "fg") or hl_attr("DiagnosticError", "fg") or 0xfb4934
+  local changed = P and P.yellow or hl_attr("Changed", "fg") or hl_attr("DiagnosticWarn", "fg") or 0xfabd2f
   set("NvtourDiffAdd", { bg = blend(added, bg, 0.12) }) -- the new lines of a change
   set("NvtourDiffAddText", { bg = blend(added, bg, 0.30) }) -- the changed words in them
   set("NvtourDiffDelete", { bg = blend(removed, bg, 0.12) }) -- the old lines
@@ -1884,6 +1944,7 @@ function ask.win_opts(win)
   wo.list = false
   wo.fillchars = "eob: " -- no "~" below the last line
   wo.statuscolumn = "  " -- a left margin, also on wrapped lines (as the card, side.MARGIN)
+  wo.winhighlight = pal.WINHL
 end
 
 --- True when the right window (S.panel.win) shows the answers.
@@ -3875,6 +3936,7 @@ function side.open()
   wo.list = false
   wo.spell = false
   wo.statuscolumn = (" "):rep(side.MARGIN) -- a left margin, also on wrapped lines
+  wo.winhighlight = pal.WINHL
   wo.fillchars = "eob: " -- no "~" below the last line
   wo.breakindentopt = "list:-1" -- a wrapped item of a list goes on under its text, not under the bullet
   balance_side_diagram()
