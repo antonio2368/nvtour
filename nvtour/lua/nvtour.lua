@@ -9959,7 +9959,7 @@ H.ask = function(a)
   return { ok = true, id = q.id, bridge = bridge.pid, name = bridge.name, message = "nvtour: asked pi " .. ask.label(bridge) }
 end
 
--- The compose box (nvtour://ask): an editable buffer in a split above the right window, where the user
+-- The compose box (nvtour://ask): an editable buffer in a split below the right window, where the user
 -- writes the question. It stays open when the user goes to another window, and keeps its text (the
 -- draft) when it closes: `q` closes it, <C-s> (and <CR> in normal mode) sends the question and
 -- empties it. S.asks.draft = { buf, win, anchor, from, place, bridge = { pid, name, cwd }, pin }.
@@ -10005,7 +10005,7 @@ function ask.box_title()
   return "%#NvtourPanelChapter# " .. text:gsub("%%", "%%%%") .. "%* %#NvtourAskTime#· <C-s> send · q close%*"
 end
 
---- Open the box above the right window (the answers, shown first) and go to its end in insert mode.
+--- Open the box below the right window (the answers, shown first) and go to its end in insert mode.
 function ask.box_open()
   local d = S.asks.draft
   local buf = ask.box_buf()
@@ -10019,7 +10019,7 @@ function ask.box_open()
     end
     local anchor = S.panel.win
     local height = math.max(4, math.min(12, math.floor(api.nvim_win_get_height(anchor) * 0.3)))
-    d.win = api.nvim_open_win(buf, true, { split = "above", win = anchor, height = height })
+    d.win = api.nvim_open_win(buf, true, { split = "below", win = anchor, height = height })
     d.anchor = anchor
     local wo = vim.wo[d.win]
     wo.winfixheight = true

@@ -2309,7 +2309,7 @@ same.
   `_G.nvtour` ends a visual selection (the `'<` `'>` marks keep it), runs `nvtour --socket v:servername status`
   (`g:nvtour_cmd`) with `vim.system`, then calls `M.ask_key({ previous = true })`.
 - **Box** (`ask.box_*`, `M.ask_box`): the question is written in `nvtour://ask` (`nofile`, `bufhidden=hide`,
-  markdown, editable), in a split above the right window (`split = "above", win = S.panel.win`, 30% of its
+  markdown, editable), in a split below the right window (`split = "below", win = S.panel.win`, 30% of its
   height, 4 to 12 lines, `winfixheight`); `ask.box_open` shows the answers first when they are not shown. The
   winbar (`ask.box_title`, `%` doubled): `Ask pi <label> about <place> · <C-s> send · q close`. The cursor goes
   to the end of the text in insert mode (`startinsert!`). `S.asks.draft = { buf, win, anchor, from, place,
@@ -2320,7 +2320,7 @@ same.
   (normal and insert) and `<CR>` (normal) send: `H.ask` with the place and the bridge of the draft; an empty
   text is not sent (a warning); a failed send keeps the draft and the box. A sent question empties the buffer,
   closes the box and forgets the place and the bridge. `q` (normal) closes the box (`ask.box_close`; the
-  focus goes back to the window of the key, `from`). A `WinClosed` of the right window under the box
+  focus goes back to the window of the key, `from`). A `WinClosed` of the right window over the box
   (`anchor`: `ask.hide`, `<leader>wQ`, `q` in the answers) closes the box (scheduled). `reset` keeps the buffer.
 - User commands: `:NvtourAsk [QUESTION]` (with a range: those lines; without a question: the box),
   `:NvtourAnswers [show|hide|toggle|clear]`.

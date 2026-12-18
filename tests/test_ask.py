@@ -451,10 +451,10 @@ def test_the_box_keeps_the_draft_moves_the_place_and_sends_many_lines(nv, cli, u
     seen = box(nv)
     assert seen["current"] and seen["lines"] == ["first line"] and "a.txt:2" in seen["winbar"] and "<C-s> send" in seen["winbar"]
     assert right_buf(nv).endswith("nvtour://answers")
-    assert len(nv.windows) == wins + 2  # the answers and the box above them
+    assert len(nv.windows) == wins + 2  # the answers and the box below them
     assert nv.exec_lua(
         "local d = _G.nvtour.state.asks.draft; local p = _G.nvtour.state.panel.win; "
-        "return vim.fn.win_screenpos(d.win)[1] < vim.fn.win_screenpos(p)[1] "
+        "return vim.fn.win_screenpos(d.win)[1] > vim.fn.win_screenpos(p)[1] "
         "and vim.fn.win_screenpos(d.win)[2] == vim.fn.win_screenpos(p)[2]"
     )
     # Leave the box: it stays open with its text.
